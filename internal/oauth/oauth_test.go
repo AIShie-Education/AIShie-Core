@@ -357,6 +357,8 @@ func TestRefreshTokenReplayRevokesGrantFamilyAndRFC7009Revoke(t *testing.T) {
 	ctx := context.Background()
 	canonical := "https://lms.example.edu/mcp"
 
+	// Part A: Confidential clients keep their sender-constrained refresh token reusable
+	// across concurrent workers (e.g. Google Gemini Cloud MCP) until revoked or expired.
 	reg, err := w.service.RegisterDynamicClient(ctx, oauth.RegisterInput{
 		ClientName:              "Gemini Enterprise",
 		RedirectURIs:            []string{"https://vertexaisearch.cloud.google.com/oauth-redirect"},
@@ -389,33 +391,80 @@ func TestRefreshTokenReplayRevokesGrantFamilyAndRFC7009Revoke(t *testing.T) {
 	grant2, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
 		ClientID: reg.ClientID, Secret: reg.ClientSecret, RefreshToken: grant1.RefreshToken, Resource: canonical,
 	}, canonical)
-	if err != nil {
-		t.Fatalf("refresh: %v", err)
+	if err != nil || grant2.RefreshToken != grant1.RefreshToken || grant2.AccessToken == grant1.AccessToken {
+		t.Fatalf("first confidential refresh: %+v %v", grant2, err)
 	}
-	// Replay grant1.RefreshToken -> revokes grant2 too!
+	// Concurrent / repeated refresh using the same confidential refresh token must also succeed.
+	grant3, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: reg.ClientID, Secret: reg.ClientSecret, RefreshToken: grant1.RefreshToken, Resource: canonical,
+	}, canonical)
+	if err != nil || grant3.RefreshToken != grant1.RefreshToken || grant3.AccessToken == grant2.AccessToken {
+		t.Fatalf("second confidential refresh: %+v %v", grant3, err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant2.AccessToken); err != nil {
+		t.Fatalf("grant2 access token rejected after concurrent refresh: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant3.AccessToken); err != nil {
+		t.Fatalf("grant3 access token rejected: %v", err)
+	}
+
+	// RFC 7009 revoke revokes the grant family immediately (both access tokens and refresh token).
+	if err := w.service.RevokeToken(ctx, reg.ClientID, reg.ClientSecret, grant1.RefreshToken); err != nil {
+		t.Fatalf("revoke confidential refresh token: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant2.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("grant2 access token survived RFC 7009 revocation: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant3.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("grant3 access token survived RFC 7009 revocation: %v", err)
+	}
 	if _, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
 		ClientID: reg.ClientID, Secret: reg.ClientSecret, RefreshToken: grant1.RefreshToken, Resource: canonical,
 	}, canonical); !errors.Is(err, oauth.ErrInvalidGrant) {
-		t.Fatalf("refresh replay: %v", err)
-	}
-	if _, err := w.service.Authenticate(ctx, grant2.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
-		t.Fatalf("access token survived refresh replay: %v", err)
+		t.Fatalf("revoked confidential refresh token still worked: %v", err)
 	}
 
-	// RFC 7009 revoke on a fresh grant.
-	q2 := q
-	redirected2, _ := w.service.CreateAuthorizationCode(ctx, w.owner, false, oauth.AuthorizeDecision{
-		Query: q2, Approve: true, AgentID: &w.agent, Scopes: []string{oauth.ScopeRead},
-	}, canonical)
-	p2, _ := url.Parse(redirected2)
-	grant3, _ := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
-		ClientID: reg.ClientID, Secret: reg.ClientSecret, Code: p2.Query().Get("code"),
-		RedirectURI: q2.RedirectURI, CodeVerifier: verifier, Resource: canonical,
-	}, canonical)
-	if err := w.service.RevokeToken(ctx, reg.ClientID, reg.ClientSecret, grant3.RefreshToken); err != nil {
-		t.Fatalf("revoke refresh token: %v", err)
+	// Part B: Public clients (token_endpoint_auth_method=none) strictly rotate refresh tokens
+	// and revoke the whole grant family on refresh token replay.
+	pub, err := w.service.RegisterDynamicClient(ctx, oauth.RegisterInput{
+		ClientName:              "Public CLI",
+		RedirectURIs:            []string{"http://127.0.0.1/callback"},
+		TokenEndpointAuthMethod: oauth.AuthMethodNone,
+	})
+	if err != nil {
+		t.Fatalf("register public DCR: %v", err)
 	}
-	if _, err := w.service.Authenticate(ctx, grant3.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
-		t.Fatalf("access token survived RFC 7009 revocation: %v", err)
+	pubQ := oauth.AuthorizeQuery{
+		ResponseType: "code", ClientID: pub.ClientID, RedirectURI: "http://127.0.0.1:51111/callback",
+		CodeChallenge: pkcePair(verifier), CodeChallengeMethod: "S256", Scope: "mcp.read", Resource: canonical,
+	}
+	pubRedir, err := w.service.CreateAuthorizationCode(ctx, w.owner, false, oauth.AuthorizeDecision{
+		Query: pubQ, Approve: true, AgentID: &w.agent, Scopes: []string{oauth.ScopeRead},
+	}, canonical)
+	if err != nil {
+		t.Fatalf("authorize public: %v", err)
+	}
+	pubParsed, _ := url.Parse(pubRedir)
+	pub1, err := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
+		ClientID: pub.ClientID, Code: pubParsed.Query().Get("code"),
+		RedirectURI: pubQ.RedirectURI, CodeVerifier: verifier, Resource: canonical,
+	}, canonical)
+	if err != nil {
+		t.Fatalf("exchange public: %v", err)
+	}
+	pub2, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: pub.ClientID, RefreshToken: pub1.RefreshToken, Resource: canonical,
+	}, canonical)
+	if err != nil || pub2.RefreshToken == pub1.RefreshToken {
+		t.Fatalf("rotate public refresh: %+v %v", pub2, err)
+	}
+	// Replay pub1.RefreshToken -> revokes pub2 too!
+	if _, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: pub.ClientID, RefreshToken: pub1.RefreshToken, Resource: canonical,
+	}, canonical); !errors.Is(err, oauth.ErrInvalidGrant) {
+		t.Fatalf("public refresh replay: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, pub2.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("public access token survived refresh replay: %v", err)
 	}
 }
