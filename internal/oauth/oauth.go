@@ -530,9 +530,11 @@ type RefreshInput struct {
 	Resource     string
 }
 
-// RefreshAccessToken exchanges a rotating refresh token for a fresh access token
-// and refresh token; replaying an already-rotated refresh token revokes the entire
-// grant family in a committed transaction.
+// RefreshAccessToken exchanges a refresh token for a fresh access token.
+// Per OAuth 2.1 §4.3.1, public clients (auth method "none") enforce strict single-use
+// rotation where replaying a rotated refresh token revokes the entire grant family;
+// confidential clients keep their sender-constrained refresh token reusable across
+// concurrent requests until revoked or expired.
 func (s *Service) RefreshAccessToken(ctx context.Context, in RefreshInput, canonicalResource string) (IssuedGrant, error) {
 	if !ShapedRefreshToken(in.RefreshToken) {
 		return IssuedGrant{}, ErrInvalidGrant
@@ -560,7 +562,8 @@ func (s *Service) RefreshAccessToken(ctx context.Context, in RefreshInput, canon
 		if !slices.Contains(row.ClientGrantTypes, GrantRefreshToken) {
 			return ErrUnauthorizedClient
 		}
-		if row.RotatedAt != nil {
+		publicClient := row.ClientAuthMethod == AuthMethodNone
+		if publicClient && row.RotatedAt != nil {
 			id := row.GrantID
 			replayGrantID = &id
 			return errReplayDetected
@@ -575,6 +578,14 @@ func (s *Service) RefreshAccessToken(ctx context.Context, in RefreshInput, canon
 		scopes, err := RequestedScopes(in.Requested, row.Scopes)
 		if err != nil {
 			return err
+		}
+		if !publicClient {
+			accessVal, expiresAt, err := issueGrantAccessToken(ctx, q, row.ClientID, row.AgentActorID, row.GrantID, scopes, now)
+			if err != nil {
+				return err
+			}
+			out = IssuedGrant{AccessToken: accessVal, RefreshToken: in.RefreshToken, Scopes: scopes, ExpiresAt: expiresAt}
+			return nil
 		}
 		if err := q.MarkOAuthRefreshTokenRotated(ctx, dbq.MarkOAuthRefreshTokenRotatedParams{
 			ID: row.ID, RotatedAt: &now,
@@ -641,20 +652,29 @@ func (s *Service) RevokeToken(ctx context.Context, clientID uuid.UUID, secret, p
 	})
 }
 
-func issueGrantTokens(ctx context.Context, q *dbq.Queries, clientID, agentActorID, grantID uuid.UUID,
-	authorizedBy *uuid.UUID, clientGrantTypes, scopes []string, now time.Time) (IssuedGrant, error) {
+func issueGrantAccessToken(ctx context.Context, q *dbq.Queries, clientID, agentActorID, grantID uuid.UUID,
+	scopes []string, now time.Time) (string, time.Time, error) {
 	access, err := NewAccessToken()
 	if err != nil {
-		return IssuedGrant{}, err
+		return "", time.Time{}, err
 	}
 	expiresAt := now.Add(AccessTokenTTL)
 	if err := q.InsertOAuthAccessToken(ctx, dbq.InsertOAuthAccessTokenParams{
 		ID: ids.New(), ClientID: clientID, AgentActorID: agentActorID, GrantID: &grantID,
 		TokenHash: access.Hash, Scopes: scopes, Resource: Resource, CreatedAt: now, ExpiresAt: expiresAt,
 	}); err != nil {
+		return "", time.Time{}, err
+	}
+	return access.Value, expiresAt, nil
+}
+
+func issueGrantTokens(ctx context.Context, q *dbq.Queries, clientID, agentActorID, grantID uuid.UUID,
+	authorizedBy *uuid.UUID, clientGrantTypes, scopes []string, now time.Time) (IssuedGrant, error) {
+	accessVal, expiresAt, err := issueGrantAccessToken(ctx, q, clientID, agentActorID, grantID, scopes, now)
+	if err != nil {
 		return IssuedGrant{}, err
 	}
-	out := IssuedGrant{AccessToken: access.Value, Scopes: scopes, ExpiresAt: expiresAt}
+	out := IssuedGrant{AccessToken: accessVal, Scopes: scopes, ExpiresAt: expiresAt}
 	if slices.Contains(clientGrantTypes, GrantRefreshToken) {
 		refresh, err := NewRefreshToken()
 		if err != nil {
