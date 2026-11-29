@@ -7,8 +7,8 @@ import (
 	"crypto/md5" //nolint:gosec // ISO 32000 PDF standard encryption requires MD5
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 type cryptMethod int
@@ -102,8 +102,15 @@ func newCrypt(enc pdfDict, id0 []byte) (*pdfCrypt, error) {
 		if n < 5 || n > 16 || len(o) < 32 || len(u) < 16 {
 			return nil, malformedf("encryption dictionary is invalid")
 		}
-		pbytes := make([]byte, 4)
-		binary.LittleEndian.PutUint32(pbytes, uint32(int32(pv))) //nolint:gosec // PDF /P flags are a signed 32-bit bitmask in ISO 32000
+		if pv < math.MinInt32 || pv > math.MaxInt32 {
+			return nil, malformedf("encryption permissions are out of range")
+		}
+		pbytes := []byte{
+			byte(pv & 0xff),
+			byte((pv >> 8) & 0xff),
+			byte((pv >> 16) & 0xff),
+			byte((pv >> 24) & 0xff),
+		}
 		if key := rc4Key(padding, []byte(o[:32]), pbytes, id0, r, n, c.metadata); checkUser(key, []byte(u), id0, r) {
 			c.key = key
 			return c, nil
