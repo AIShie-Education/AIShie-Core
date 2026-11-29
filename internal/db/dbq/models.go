@@ -611,18 +611,55 @@ type OauthAccessToken struct {
 	ExpiresAt    time.Time
 	RevokedAt    *time.Time
 	LastUsedAt   *time.Time
+	GrantID      *uuid.UUID
+}
+
+type OauthAuthorizationCode struct {
+	ID                  uuid.UUID
+	ClientID            uuid.UUID
+	AgentActorID        uuid.UUID
+	AuthorizedByActorID uuid.UUID
+	CodeHash            string
+	RedirectUri         string
+	Scopes              []string
+	Resource            string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+	UsedAt              *time.Time
+	RevokedAt           *time.Time
 }
 
 type OauthClient struct {
-	ID               uuid.UUID
-	AgentActorID     uuid.UUID
-	Label            string
-	SecretHash       string
-	Scopes           []string
-	CreatedByActorID *uuid.UUID
-	CreatedAt        time.Time
-	RotatedAt        *time.Time
-	RevokedAt        *time.Time
+	ID                      uuid.UUID
+	AgentActorID            *uuid.UUID
+	Label                   string
+	SecretHash              *string
+	Scopes                  []string
+	CreatedByActorID        *uuid.UUID
+	CreatedAt               time.Time
+	RotatedAt               *time.Time
+	RevokedAt               *time.Time
+	RedirectUris            []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	Dynamic                 bool
+}
+
+type OauthRefreshToken struct {
+	ID                  uuid.UUID
+	GrantID             uuid.UUID
+	ClientID            uuid.UUID
+	AgentActorID        uuid.UUID
+	AuthorizedByActorID *uuid.UUID
+	TokenHash           string
+	Scopes              []string
+	Resource            string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+	RotatedAt           *time.Time
+	RevokedAt           *time.Time
 }
 
 type PeerForm struct {

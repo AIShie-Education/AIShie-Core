@@ -172,6 +172,13 @@ func NewHandler(d Deps) http.Handler {
 		mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.oauthAuthorizationServer)
 		mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.oauthProtectedResource)
 		mux.HandleFunc("POST /v1/oauth/token", s.oauthToken)
+		mux.HandleFunc("POST /v1/oauth/register", s.oauthRegister)
+		mux.HandleFunc("POST /v1/oauth/revoke", s.oauthRevoke)
+		mux.HandleFunc("GET /oauth/authorize", s.oauthAuthorizeEntry)
+		if d.Auth != nil {
+			mux.Handle("GET /v1/oauth/authorize", s.authenticated(s.oauthAuthorizePreview))
+			mux.Handle("POST /v1/oauth/authorize", s.authenticated(s.oauthAuthorize))
+		}
 	}
 
 	if d.Pipeline != nil {
@@ -221,12 +228,12 @@ func NewHandler(d Deps) http.Handler {
 			panic("httpapi: trusted origin " + o + ": " + err.Error())
 		}
 	}
-	// The agents' door takes a bearer token and never a cookie: a page on
-	// another site has no credential of anyone's to bring there, so the
-	// guard would protect nothing on it. And agents that run in a browser or
-	// an app send an Origin of their own (Claude's custom connectors, from
-	// claude.ai), which the guard refused.
+	// The agents' door and public OAuth endpoints do not take session cookies,
+	// so browser-based MCP clients and connectors can call them cross-origin.
 	guard.AddInsecureBypassPattern(MCPPath)
+	guard.AddInsecureBypassPattern("/v1/oauth/token")
+	guard.AddInsecureBypassPattern("/v1/oauth/register")
+	guard.AddInsecureBypassPattern("/v1/oauth/revoke")
 	return s.logged(s.recovered(s.cors(guard.Handler(s.routed(mux)))))
 }
 
@@ -682,6 +689,10 @@ func (s *server) cors(next http.Handler) http.Handler {
 			mcpCORS(w, r, next)
 			return
 		}
+		if isPublicOAuthPath(r.URL.Path) {
+			oauthPublicCORS(w, r, next)
+			return
+		}
 		if origin := r.Header.Get("Origin"); trusted[origin] {
 			h := w.Header()
 			h.Set("Access-Control-Allow-Origin", origin)
@@ -717,6 +728,32 @@ func mcpCORS(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 		h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+		h.Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	next.ServeHTTP(w, r)
+}
+
+func isPublicOAuthPath(p string) bool {
+	switch p {
+	case "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource",
+		"/v1/oauth/token", "/v1/oauth/register", "/v1/oauth/revoke":
+		return true
+	}
+	return false
+}
+
+func oauthPublicCORS(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	if r.Header.Get("Origin") == "" {
+		next.ServeHTTP(w, r)
+		return
+	}
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", "*")
+	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+		h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept")
 		h.Set("Access-Control-Max-Age", "600")
 		w.WriteHeader(http.StatusNoContent)
 		return

@@ -401,6 +401,7 @@ type Querier interface {
 	// no. A seat past its expiry, or orphaned (SeatOrphaned), is locked by id
 	// before it is removed.
 	GetLiveMembership(ctx context.Context, arg GetLiveMembershipParams) (GetLiveMembershipRow, error)
+	GetMCPAgentForAuthorize(ctx context.Context, arg GetMCPAgentForAuthorizeParams) (GetMCPAgentForAuthorizeRow, error)
 	// One file's current completed text, its source, revision and filename.
 	GetMaterialFileText(ctx context.Context, arg GetMaterialFileTextParams) (GetMaterialFileTextRow, error)
 	// By id, removed rows included: re-authorizing a proposal checks the very
@@ -424,6 +425,7 @@ type Querier interface {
 	// Every MCP request checks the token, its client and its agent again. Rotation
 	// and revocation mark every outstanding token revoked in the same transaction.
 	GetOAuthAccessTokenByHash(ctx context.Context, tokenHash string) (GetOAuthAccessTokenByHashRow, error)
+	GetOAuthClientByID(ctx context.Context, id uuid.UUID) (GetOAuthClientByIDRow, error)
 	GetOAuthClientForAgent(ctx context.Context, arg GetOAuthClientForAgentParams) (GetOAuthClientForAgentRow, error)
 	// The actor's live password, and whether someone else set it for them to
 	// change (must_change).
@@ -579,9 +581,11 @@ type Querier interface {
 	// (submission_fits_assignment), and nothing is written.
 	InsertMissingSubmission(ctx context.Context, arg InsertMissingSubmissionParams) (int64, error)
 	InsertOAuthAccessToken(ctx context.Context, arg InsertOAuthAccessTokenParams) error
-	// Agent-actor OAuth Client Credentials (migration 0034). Lists deliberately
-	// select no secret or token hash; those are needed only by authentication.
+	InsertOAuthAuthorizationCode(ctx context.Context, arg InsertOAuthAuthorizationCodeParams) error
+	// Agent-actor OAuth 2.1 (migrations 0034 and 0035). Lists deliberately select
+	// no secret, authorization code, or token hash; those are needed only by authentication.
 	InsertOAuthClient(ctx context.Context, arg InsertOAuthClientParams) error
+	InsertOAuthRefreshToken(ctx context.Context, arg InsertOAuthRefreshTokenParams) error
 	InsertPeerForm(ctx context.Context, arg InsertPeerFormParams) error
 	InsertPeerReview(ctx context.Context, arg InsertPeerReviewParams) error
 	// Written with its sheet (peer_review_entry_kept), its course the sheet's.
@@ -654,6 +658,7 @@ type Querier interface {
 	ListActionsByMember(ctx context.Context, arg ListActionsByMemberParams) ([]Action, error)
 	// When each of these actions, the deletions that emptied others, ran.
 	ListActionsRedactedAt(ctx context.Context, ids []uuid.UUID) ([]ListActionsRedactedAtRow, error)
+	ListActiveMCPAgentsForOwner(ctx context.Context, arg ListActiveMCPAgentsForOwnerParams) ([]ListActiveMCPAgentsForOwnerRow, error)
 	// Everyone registered, as GetActorView sees them: people and agents, not the
 	// system actor, which nobody registers or manages, nor a service, whose
 	// credentials are listed with service.list_credentials. The search is a piece of
@@ -929,7 +934,8 @@ type Querier interface {
 	// caller's own that count now, which me.conversations works out before
 	// this, as authorization would: nothing here reads anyone else's.
 	ListMyConversations(ctx context.Context, arg ListMyConversationsParams) ([]ListMyConversationsRow, error)
-	ListOAuthClientsForAgent(ctx context.Context, agentActorID uuid.UUID) ([]ListOAuthClientsForAgentRow, error)
+	ListOAuthClientsForAgent(ctx context.Context, agentActorID *uuid.UUID) ([]ListOAuthClientsForAgentRow, error)
+	ListOAuthGrantsForAgent(ctx context.Context, agentActorID uuid.UUID) ([]ListOAuthGrantsForAgentRow, error)
 	// Which of these uploads, each given with the course its key names, are
 	// this deployment's and attached to nothing? The course must be one this
 	// database has. document.upload_url, conversation.upload_url and
@@ -1272,10 +1278,12 @@ type Querier interface {
 	// Writes to one bucket are counted one at a time: each takes this before it
 	// counts, to the end of its transaction (memory.LockKey).
 	LockMemoryBucket(ctx context.Context, arg LockMemoryBucketParams) error
+	LockOAuthAuthorizationCodeByHash(ctx context.Context, codeHash string) (LockOAuthAuthorizationCodeByHashRow, error)
 	// Secret verification, token issue, rotation and revocation serialize on the
 	// client row, so a rotation cannot leave a newly issued token valid under the
 	// old secret. Agent kind and standing are checked on every token request.
 	LockOAuthClientForToken(ctx context.Context, id uuid.UUID) (LockOAuthClientForTokenRow, error)
+	LockOAuthRefreshTokenByHash(ctx context.Context, tokenHash string) (LockOAuthRefreshTokenByHashRow, error)
 	// An owner's agents are counted against the limit one creation, or one
 	// reactivation, at a time. NO KEY UPDATE, not UPDATE: the call's own action
 	// row, and every other action row naming the owner, holds KEY SHARE on this
@@ -1347,6 +1355,8 @@ type Querier interface {
 	// A participant has read a conversation up to a seq, now: its place moves
 	// forward to it, and never back.
 	MarkConversationRead(ctx context.Context, arg MarkConversationReadParams) (int32, error)
+	MarkOAuthAuthorizationCodeUsed(ctx context.Context, arg MarkOAuthAuthorizationCodeUsedParams) error
+	MarkOAuthRefreshTokenRotated(ctx context.Context, arg MarkOAuthRefreshTokenRotatedParams) error
 	MaxVersionSeq(ctx context.Context, documentID uuid.UUID) (int32, error)
 	// Of these students, those a grade on the submission names, any state.
 	MemberGradedOnSubmission(ctx context.Context, arg MemberGradedOnSubmissionParams) ([]uuid.UUID, error)
@@ -1472,8 +1482,15 @@ type Querier interface {
 	// set (by it or otherwise), and when the email it was sent to changes.
 	RevokeInvites(ctx context.Context, arg RevokeInvitesParams) error
 	RevokeJoinLink(ctx context.Context, arg RevokeJoinLinkParams) (int64, error)
+	RevokeOAuthAccessTokenByHash(ctx context.Context, arg RevokeOAuthAccessTokenByHashParams) error
 	RevokeOAuthAccessTokensForClient(ctx context.Context, arg RevokeOAuthAccessTokensForClientParams) error
+	RevokeOAuthAuthorizationCodesForClient(ctx context.Context, arg RevokeOAuthAuthorizationCodesForClientParams) error
 	RevokeOAuthClient(ctx context.Context, arg RevokeOAuthClientParams) (int64, error)
+	RevokeOAuthGrantAccessTokens(ctx context.Context, arg RevokeOAuthGrantAccessTokensParams) error
+	RevokeOAuthGrantAccessTokensForAgent(ctx context.Context, arg RevokeOAuthGrantAccessTokensForAgentParams) (int64, error)
+	RevokeOAuthGrantRefreshTokens(ctx context.Context, arg RevokeOAuthGrantRefreshTokensParams) error
+	RevokeOAuthGrantRefreshTokensForAgent(ctx context.Context, arg RevokeOAuthGrantRefreshTokensForAgentParams) (int64, error)
+	RevokeOAuthRefreshTokensForClient(ctx context.Context, arg RevokeOAuthRefreshTokensForClientParams) error
 	RevokePasswordCredentials(ctx context.Context, arg RevokePasswordCredentialsParams) error
 	// Every runtime token of an agent's that is not revoked: one at most.
 	RevokeRuntimeTokens(ctx context.Context, arg RevokeRuntimeTokensParams) ([]uuid.UUID, error)
