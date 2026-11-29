@@ -19,7 +19,7 @@ import (
 )
 
 func meTools(d Deps) []tool.Tool {
-	return []tool.Tool{meGet(d.SchoolTimeZone), meMemberships(), meConversations(), credentialList(), credentialIssueToken(),
+	return []tool.Tool{meGet(d), meMemberships(), meConversations(), credentialList(), credentialIssueToken(),
 		credentialSetPassword(), credentialRevoke()}
 }
 
@@ -58,7 +58,8 @@ type MeOut struct {
 	// Absent for everyone who administers nothing, agents always among them,
 	// so that their answer is what it was before there were departments'
 	// administrators.
-	Administers []Administered `json:"administers,omitempty" jsonschema:"the departments you are appointed to administer; you administer every department beneath them too (department.list_tree)"`
+	Administers           []Administered `json:"administers,omitempty" jsonschema:"the departments you are appointed to administer; you administer every department beneath them too (department.list_tree)"`
+	DocumentTranscription bool           `json:"document_transcription,omitempty" jsonschema:"whether document text transcription is active on this installation, either via the built-in worker or an active document_text service credential"`
 }
 
 type Administered struct {
@@ -68,7 +69,7 @@ type Administered struct {
 	AppointedAt   time.Time `json:"appointed_at"`
 }
 
-func meGet(schoolTimeZone *time.Location) tool.Tool {
+func meGet(d Deps) tool.Tool {
 	return tool.Define(tool.Spec[Empty, MeOut]{
 		Name: "me.get",
 		Description: "Who the caller is: the actor this credential belongs to, with the email and the login ID (a student " +
@@ -85,8 +86,8 @@ func meGet(schoolTimeZone *time.Location) tool.Tool {
 			}
 			out := MeOut{ID: a.ID, Kind: a.Kind, DisplayName: a.DisplayName, Email: a.Email, LoginID: a.LoginID, Status: a.Status,
 				PlatformRole: a.PlatformRole, OwnerActorID: a.OwnerActorID, Hosting: a.Hosting}
-			if schoolTimeZone != nil {
-				zone := schoolTimeZone.String()
+			if d.SchoolTimeZone != nil {
+				zone := d.SchoolTimeZone.String()
 				out.TimeZone = &zone
 			}
 			if a.Email != nil {
@@ -103,6 +104,23 @@ func meGet(schoolTimeZone *time.Location) tool.Tool {
 				for _, r := range rows {
 					out.Administers = append(out.Administers, Administered{DeptID: r.DeptID, Name: r.Name,
 						AppointmentID: r.ID, AppointedAt: r.AppointedAt})
+				}
+			}
+			if a.Kind == "human" {
+				if d.Transcriber != nil {
+					active, _, err := d.Transcriber.Active(ctx, rc.Q)
+					if err != nil {
+						return MeOut{}, err
+					}
+					out.DocumentTranscription = active
+				} else {
+					svc := domain.ServiceDocumentText
+					now := rc.Now
+					active, err := rc.Q.HasActiveServiceCredential(ctx, dbq.HasActiveServiceCredentialParams{Service: &svc, Now: &now})
+					if err != nil {
+						return MeOut{}, err
+					}
+					out.DocumentTranscription = active
 				}
 			}
 			return out, nil

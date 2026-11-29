@@ -422,3 +422,34 @@ func TestSecretsKey(t *testing.T) {
 		})
 	}
 }
+
+func TestFromEnvTranscribeAndRuntimeURL(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://postgres:postgres@127.0.0.1:5432/aishie_test?sslmode=disable")
+	t.Setenv("SIGNING_KEY", strings.Repeat("s", 32))
+	t.Setenv("PUBLIC_URL", "https://lms.example.edu")
+	t.Setenv("RUNTIME_AUDIENCES", "https://lms.example.edu/runtime")
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("default runtime URL from audience: %v", err)
+	}
+	if !c.Transcribe || c.RuntimeURL != "https://lms.example.edu/runtime" || c.TranscribeAllowPrivateEndpoints {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
+
+	t.Setenv("RUNTIME_URL", "http://runtime:9091/runtime")
+	t.Setenv("TRANSCRIBE", "false")
+	t.Setenv("TRANSCRIBE_ALLOW_PRIVATE_ENDPOINTS", "true")
+	c, err = FromEnv()
+	if err != nil {
+		t.Fatalf("explicit runtime URL: %v", err)
+	}
+	if c.Transcribe || c.RuntimeURL != "http://runtime:9091/runtime" || !c.TranscribeAllowPrivateEndpoints {
+		t.Fatalf("unexpected overrides: %+v", c)
+	}
+
+	t.Setenv("RUNTIME_URL", "ftp://runtime.invalid/runtime")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("expected invalid RUNTIME_URL scheme to be rejected")
+	}
+}

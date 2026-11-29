@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/AIShie-Education/AIShie-Core/internal/auth"
@@ -36,6 +38,7 @@ import (
 	"github.com/AIShie-Education/AIShie-Core/internal/sso"
 	"github.com/AIShie-Education/AIShie-Core/internal/tool"
 	"github.com/AIShie-Education/AIShie-Core/internal/tools"
+	"github.com/AIShie-Education/AIShie-Core/internal/transcribe"
 	"github.com/AIShie-Education/AIShie-Core/internal/version"
 	"github.com/AIShie-Education/AIShie-Core/internal/wake"
 )
@@ -251,15 +254,48 @@ func serve(cfg config.Config) error {
 
 	reg := tool.NewRegistry()
 	pl := pipeline.New(pool, reg, pipeline.Config{ProposalTTL: cfg.ProposalTTL, Secrets: signatures, Wake: hub})
+	keys, err := keyring(cfg)
+	if err != nil {
+		return err
+	}
 	// Single sign-on's providers: the operator's is discovered now, and if
 	// it cannot be reached the server does not start — better that than a
 	// sign-in page that fails for everyone with nothing in the log to say
 	// why. The site's are read at each sign-in.
-	providers, err := ssoProviders(ctx, pool, cfg, log)
+	providers, err := ssoProviders(ctx, pool, cfg, keys, log)
 	if err != nil {
 		return err
 	}
+	asserter, err := newAsserter(pool, cfg)
+	if err != nil {
+		return err
+	}
+
+	var rtClient *transcribe.RuntimeClient
+	if cfg.RuntimeURL != "" && asserter != nil {
+		aud := strings.TrimRight(cfg.RuntimeURL, "/")
+		if len(cfg.RuntimeAudiences) > 0 {
+			aud = cfg.RuntimeAudiences[0]
+		}
+		rtClient, err = transcribe.NewRuntimeClient(cfg.RuntimeURL, aud, asserter)
+		if err != nil {
+			return err
+		}
+	}
+	transcriber := transcribe.New(transcribe.Options{
+		Pool:                  pool,
+		Blob:                  store,
+		Secrets:               keys,
+		Runtime:               rtClient,
+		Wake:                  hub,
+		Complete:              tools.CompleteTranscribedFile(pool, time.Now),
+		AllowPrivateEndpoints: cfg.TranscribeAllowPrivateEndpoints,
+		Enabled:               cfg.Transcribe,
+		Log:                   log,
+	})
+
 	tools.RegisterAll(reg, tools.Deps{Pipeline: pl, Blob: store, Uploads: signer, MaxUploadBytes: cfg.MaxUploadBytes, SSO: providers,
+		Secrets: keys, Transcriber: transcriber,
 		Attachments: tools.AttachmentLimits{MaxBytes: cfg.AttachmentMaxBytes, PerMessage: cfg.AttachmentMaxPerMessage,
 			ConversationBytes: cfg.AttachmentMaxConversationBytes},
 		Documents:               tools.DocumentLimits{FilesPerVersion: cfg.DocumentMaxFilesPerVersion, VersionBytes: cfg.DocumentMaxVersionBytes},
@@ -282,13 +318,16 @@ func serve(cfg config.Config) error {
 		}
 	}
 
+	transcribeDone := make(chan struct{})
+	if cfg.Transcribe {
+		go func() { defer close(transcribeDone); transcriber.Run(ctx) }()
+	} else {
+		close(transcribeDone)
+	}
+
 	authn := auth.NewAuthenticator(pool, cfg.SessionTTL)
 	oauthService := oauth.NewService(pool)
 	calls := ratelimit.New(cfg.CallsPerMinute, cfg.CallsBurst)
-	asserter, err := newAsserter(pool, cfg)
-	if err != nil {
-		return err
-	}
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpapi.NewHandler(httpapi.Deps{
@@ -331,10 +370,10 @@ func serve(cfg config.Config) error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	// Let a sweep in flight finish its current step and hand its lock back
-	// before the pool closes underneath it; and the listener let go of its
-	// connection.
-	for _, done := range []chan struct{}{jobsDone, listenDone} {
+	// Let a sweep or transcription in flight finish its current step and hand
+	// its lock back before the pool closes underneath it; and the listener
+	// let go of its connection.
+	for _, done := range []chan struct{}{jobsDone, transcribeDone, listenDone} {
 		select {
 		case <-done:
 		case <-shutdownCtx.Done():
@@ -347,11 +386,7 @@ func serve(cfg config.Config) error {
 // the environment (OIDC_ISSUER), discovered now, and those the site's
 // administrators set up, read from the database at each sign-in, their
 // client secrets opened with SECRETS_KEY and SECRETS_KEY_PREVIOUS.
-func ssoProviders(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, log *slog.Logger) (*sso.Registry, error) {
-	keys, err := keyring(cfg)
-	if err != nil {
-		return nil, err
-	}
+func ssoProviders(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, keys *secrets.Keyring, log *slog.Logger) (*sso.Registry, error) {
 	// The operator's provider is the operator's own setting, reached
 	// wherever it is; the site's, which administrators set, are held to
 	// public addresses unless SSO_ALLOW_PRIVATE_ISSUERS (sso.NewClient).
@@ -407,8 +442,12 @@ func newAsserter(pool *pgxpool.Pool, cfg config.Config) (*auth.Asserter, error) 
 	if err != nil {
 		return nil, err
 	}
+	audiences := slices.Clone(cfg.RuntimeAudiences)
+	if len(audiences) == 0 && cfg.RuntimeURL != "" {
+		audiences = append(audiences, strings.TrimRight(cfg.RuntimeURL, "/"))
+	}
 	return auth.NewAsserter(pool, auth.AssertionConfig{Issuer: strings.TrimRight(cfg.PublicURL, "/"),
-		Audiences: cfg.RuntimeAudiences, TTL: cfg.AssertionTTL, Key: key})
+		Audiences: audiences, TTL: cfg.AssertionTTL, Key: key})
 }
 
 func sameSite(mode string) http.SameSite {
@@ -643,6 +682,36 @@ func secretsCmd(cfg config.Config, args []string, stdout io.Writer) error {
 		keys.KeyID(), rewrapped, current); err != nil {
 		return err
 	}
+
+	txSettings, err := q.GetDocumentTranscriptionSettings(ctx)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil && txSettings.ApiKeySealed != nil {
+		var txRewrapped, txCurrent int
+		if keys.Current(*txSettings.ApiKeySealed) {
+			txCurrent = 1
+		} else {
+			sealed, err := keys.Rewrap(transcribe.SecretBinding(), *txSettings.ApiKeySealed)
+			if err != nil {
+				return fmt.Errorf("secrets rewrap: document transcription API key does not open with SECRETS_KEY or SECRETS_KEY_PREVIOUS")
+			}
+			n, err := q.RewrapDocumentTranscriptionSecret(ctx, &sealed)
+			if err != nil {
+				return err
+			}
+			if n == 1 {
+				txRewrapped = 1
+			} else {
+				txCurrent = 1
+			}
+		}
+		if _, err := fmt.Fprintf(stdout, "document transcription API key under key %s: %d sealed again, %d already\n",
+			keys.KeyID(), txRewrapped, txCurrent); err != nil {
+			return err
+		}
+	}
+
 	if len(unopened) > 0 {
 		return fmt.Errorf("secrets rewrap: %d do not open with SECRETS_KEY or SECRETS_KEY_PREVIOUS: the client secrets of %s; "+
 			"keep the key that sealed them in SECRETS_KEY_PREVIOUS, or give each provider its secret again (sso.update)",

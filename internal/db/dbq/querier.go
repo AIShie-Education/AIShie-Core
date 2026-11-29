@@ -95,6 +95,7 @@ type Querier interface {
 	CountComponentChildren(ctx context.Context, parentID *uuid.UUID) (int64, error)
 	// The current sheets of the assignment: what deleting it counts.
 	CountCurrentPeerSheets(ctx context.Context, assignmentID uuid.UUID) (int32, error)
+	CountDocumentTranscriptionSummary(ctx context.Context, since time.Time) (CountDocumentTranscriptionSummaryRow, error)
 	// One use more, never past the limit: none when the limit is reached, and
 	// the CHECK course_join_link_uses_counted refuses it whatever asks.
 	CountJoinLinkUse(ctx context.Context, id uuid.UUID) (int64, error)
@@ -165,6 +166,7 @@ type Querier interface {
 	DeleteMaterialDocumentPassages(ctx context.Context, documentID uuid.UUID) (int64, error)
 	DeleteMaterialFilePassages(ctx context.Context, arg DeleteMaterialFilePassagesParams) error
 	DeleteMemory(ctx context.Context, arg DeleteMemoryParams) (int64, error)
+	DeleteOldDocumentTranscriptionJobs(ctx context.Context, finishedAt *time.Time) (int64, error)
 	DeleteSSOProvider(ctx context.Context, arg DeleteSSOProviderParams) (int64, error)
 	// The sweep: drafts nobody has written for a while, which reads leave out
 	// already. The table is a row per conversation being answered, and scanned.
@@ -195,6 +197,7 @@ type Querier interface {
 	// The version of the draft kept, as a reader finds it (GetDraft), for a
 	// write passed over: 0 for none, one gone stale, or an attempt's end.
 	DraftVersion(ctx context.Context, arg DraftVersionParams) (int64, error)
+	DropStaleDocumentTranscriptionJobs(ctx context.Context, arg DropStaleDocumentTranscriptionJobsParams) (int64, error)
 	// Staff's text in place of whatever there was: done, theirs, never written
 	// over by the service. A claim of it ends here; the service's completion of
 	// it is refused.
@@ -250,6 +253,7 @@ type Querier interface {
 	// How much an export would hold: its conversations, their messages and the
 	// answers and questions proposed in them, each with the bytes of its text.
 	ExportSize(ctx context.Context, arg ExportSizeParams) (ExportSizeRow, error)
+	FinishDocumentTranscriptionJob(ctx context.Context, arg FinishDocumentTranscriptionJobParams) error
 	// Moves a proposal to its end state. The status guard makes a lost race
 	// between two deciders, or a decider and the expiry sweep, a no-op.
 	FinishProposal(ctx context.Context, arg FinishProposalParams) (int64, error)
@@ -351,6 +355,8 @@ type Querier interface {
 	GetDocumentFile(ctx context.Context, arg GetDocumentFileParams) (DocumentVersionFile, error)
 	GetDocumentInCourse(ctx context.Context, arg GetDocumentInCourseParams) (GetDocumentInCourseRow, error)
 	GetDocumentPublishedVersion(ctx context.Context, id uuid.UUID) (*uuid.UUID, error)
+	// Built-in document transcription settings, jobs, and service credential checks.
+	GetDocumentTranscriptionSettings(ctx context.Context) (DocumentTranscriptionSetting, error)
 	GetDocumentVersionOwner(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	// A document and, when it is owned, whose it is: a submitted file belongs to
 	// its submission's student and assignment, or its group's (submission_group,
@@ -493,6 +499,7 @@ type Querier interface {
 	// Of these groups, those with work handed in (not a draft) for an assignment
 	// of their set, with it: sign-up never changes who did handed-in work.
 	GroupsWithHandedInWork(ctx context.Context, groupIds []uuid.UUID) ([]GroupsWithHandedInWorkRow, error)
+	HasActiveServiceCredential(ctx context.Context, arg HasActiveServiceCredentialParams) (bool, error)
 	// Whether an actor already has a live identity at a provider.
 	HasLiveSSOLinkAt(ctx context.Context, arg HasLiveSSOLinkAtParams) (bool, error)
 	// Whether other is the department itself or beneath it.
@@ -541,6 +548,8 @@ type Querier interface {
 	// department_tree_valid refuses one that would be too deep.
 	InsertDepartment(ctx context.Context, arg InsertDepartmentParams) error
 	InsertDocument(ctx context.Context, arg InsertDocumentParams) error
+	InsertDocumentTranscriptionJob(ctx context.Context, arg InsertDocumentTranscriptionJobParams) (uuid.UUID, error)
+	InsertDocumentTranscriptionSettings(ctx context.Context, arg InsertDocumentTranscriptionSettingsParams) (DocumentTranscriptionSetting, error)
 	// Its files are written with it, in its transaction (InsertDocumentVersionFile).
 	InsertDocumentVersion(ctx context.Context, arg InsertDocumentVersionParams) error
 	// One file of a version, written with it (document_version_file_with_its_version).
@@ -746,6 +755,7 @@ type Querier interface {
 	ListDocumentFiles(ctx context.Context, documentID uuid.UUID) ([]DocumentVersionFile, error)
 	// Where the renditions of the files of every version of a document stand.
 	ListDocumentRenditionStates(ctx context.Context, documentID uuid.UUID) ([]ListDocumentRenditionStatesRow, error)
+	ListDocumentTranscriptionJobs(ctx context.Context, arg ListDocumentTranscriptionJobsParams) ([]ListDocumentTranscriptionJobsRow, error)
 	// The live drafts waiting to be posted for one assignment.
 	ListDraftGradeIDsForAssignment(ctx context.Context, arg ListDraftGradeIDsForAssignmentParams) ([]uuid.UUID, error)
 	// ---------------------------------------------------------------------------
@@ -1502,6 +1512,7 @@ type Querier interface {
 	RevokeServiceCredential(ctx context.Context, arg RevokeServiceCredentialParams) (int64, error)
 	// Signs a person out everywhere: every browser session they have.
 	RevokeSessions(ctx context.Context, arg RevokeSessionsParams) (int64, error)
+	RewrapDocumentTranscriptionSecret(ctx context.Context, apiKeySealed *string) (int64, error)
 	// A secret sealed again under the current key, written only over what was
 	// read: a change made meanwhile is left as it is. The secret is the same, so
 	// the version does not move.
@@ -1661,6 +1672,7 @@ type Querier interface {
 	// needed: left to itself, PostgreSQL reads $2 - interval as interval - interval,
 	// and every call fails.
 	TouchCredential(ctx context.Context, arg TouchCredentialParams) error
+	TouchDocumentTranscriptionJob(ctx context.Context, arg TouchDocumentTranscriptionJobParams) error
 	// Best-effort usage accounting, at most one write a minute per token.
 	TouchOAuthAccessToken(ctx context.Context, arg TouchOAuthAccessTokenParams) error
 	TryJobLock(ctx context.Context, key int64) (bool, error)
@@ -1679,6 +1691,7 @@ type Querier interface {
 	UpdateComponent(ctx context.Context, arg UpdateComponentParams) error
 	UpdateCourse(ctx context.Context, arg UpdateCourseParams) error
 	UpdateDocumentDetails(ctx context.Context, arg UpdateDocumentDetailsParams) error
+	UpdateDocumentTranscriptionSettings(ctx context.Context, arg UpdateDocumentTranscriptionSettingsParams) (DocumentTranscriptionSetting, error)
 	UpdateGroup(ctx context.Context, arg UpdateGroupParams) error
 	UpdateGroupSet(ctx context.Context, arg UpdateGroupSetParams) error
 	// A change to an entry's text, tags or pin, which moves its version on.

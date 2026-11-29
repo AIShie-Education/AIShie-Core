@@ -14,8 +14,10 @@ import (
 	"github.com/AIShie-Education/AIShie-Core/internal/memory"
 	"github.com/AIShie-Education/AIShie-Core/internal/pipeline"
 	"github.com/AIShie-Education/AIShie-Core/internal/ratelimit"
+	"github.com/AIShie-Education/AIShie-Core/internal/secrets"
 	"github.com/AIShie-Education/AIShie-Core/internal/sso"
 	"github.com/AIShie-Education/AIShie-Core/internal/tool"
+	"github.com/AIShie-Education/AIShie-Core/internal/transcribe"
 )
 
 // Deps is what tools need beyond their execution context.
@@ -66,6 +68,10 @@ type Deps struct {
 	// (conversation.draft), in this process, keyed by the conversation.
 	// Nil means DraftWritesPerSecond, in bursts of as many.
 	Drafts *ratelimit.Limiter
+	// Secrets seals platform transcription API keys with SECRETS_KEY.
+	Secrets *secrets.Keyring
+	// Transcriber coordinates built-in PDF/text transcription via the agent runtime.
+	Transcriber *transcribe.Service
 }
 
 // DefaultMaxUploadBytes is 50 MiB: a scanned exam script, not a video.
@@ -110,6 +116,7 @@ func RegisterAll(reg *tool.Registry, d Deps) {
 	reg.Register(documentTools(d)...)
 	reg.Register(courseMaterialsSearch())
 	reg.Register(textTools(d)...)
+	reg.Register(documentTranscriptionAdminTools(d)...)
 	reg.Register(serviceTools()...)
 	reg.Register(agentRuntimeTools()...)
 	reg.Register(renditionTools(d)...)

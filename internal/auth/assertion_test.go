@@ -567,3 +567,42 @@ func TestTheKeySetIsOneEd25519Key(t *testing.T) {
 		t.Fatalf("go-jose's thumbprint: %x %v, kid %s", tp, err, a.KeyID())
 	}
 }
+
+func TestAssertService(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	key, _ := auth.AssertionKey(nil, testSigningKey)
+	a, err := auth.NewAsserter(nil, auth.AssertionConfig{
+		Issuer:    issuer,
+		Audiences: []string{runtimeAud},
+		TTL:       5 * time.Minute,
+		Key:       key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetClock(func() time.Time { return now })
+
+	if _, err := a.AssertService("https://other.example/runtime"); !apperr.Is(err, apperr.InvalidArgument) {
+		t.Fatalf("unknown audience err = %v, want apperr.InvalidArgument", err)
+	}
+	got, err := a.AssertService(runtimeAud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExp := now.Add(120 * time.Second).UTC()
+	if !got.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("ExpiresAt = %v, want %v", got.ExpiresAt, wantExp)
+	}
+	_, claims := verified(t, a.KeySet(), got.Token, now)
+	if claims["sub"] != auth.ServiceCoreSubject {
+		t.Errorf("sub = %v, want %q", claims["sub"], auth.ServiceCoreSubject)
+	}
+	if claims["kind"] != "service" {
+		t.Errorf("kind = %v, want service", claims["kind"])
+	}
+	for _, absent := range []string{"name", "sid", "email", "login_id", "platform_role"} {
+		if _, ok := claims[absent]; ok {
+			t.Errorf("unexpected human claim %q present on service assertion", absent)
+		}
+	}
+}

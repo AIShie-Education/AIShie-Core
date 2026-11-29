@@ -129,7 +129,7 @@ WITH picked AS (
 )
 UPDATE document_version_text t
 SET status = 'working', lease_id = gen_random_uuid(), claimed_until = sqlc.arg(claimed_until),
-    claimed_by_credential_id = sqlc.arg(credential_id), claimed_at = sqlc.arg(now),
+    claimed_by_credential_id = sqlc.narg(credential_id), claimed_at = sqlc.arg(now),
     attempts = t.attempts + 1, updated_at = sqlc.arg(now)
 FROM picked, document_version_file f
 WHERE t.version_id = picked.version_id AND t.file_id = picked.file_id AND f.id = t.file_id

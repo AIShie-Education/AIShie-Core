@@ -3107,6 +3107,72 @@ SELECT pg_temp.ok('and its peer form, every sheet and its entries with it; anoth
         END IF;
     END $chk$ $q$);
 
+-- ── 0036 document_transcription_settings & document_transcription_job ──
+SELECT pg_temp.fails('settings cannot be enabled without a complete provider, model and sealed key', '23514', $q$
+    INSERT INTO document_transcription_settings (enabled, provider, adapter, model)
+    VALUES (true, 'openai', 'openai_chat', 'gpt-4o-mini') $q$);
+SELECT pg_temp.fails('bedrock requires a region when enabled', '23514', $q$
+    INSERT INTO document_transcription_settings (enabled, provider, adapter, model, api_key_sealed)
+    VALUES (true, 'bedrock', 'bedrock_converse', 'anthropic.claude-3-5-sonnet',
+            'v1.0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') $q$);
+SELECT pg_temp.fails('region is accepted only for bedrock', '23514', $q$
+    INSERT INTO document_transcription_settings (enabled, provider, adapter, model, region, api_key_sealed)
+    VALUES (false, 'openai', 'openai_chat', 'gpt-4o-mini', 'us-east-1',
+            'v1.0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') $q$);
+SELECT pg_temp.fails('transcription base_url must be http or https', '23514', $q$
+    INSERT INTO document_transcription_settings (enabled, provider, adapter, model, base_url, api_key_sealed)
+    VALUES (false, 'openai', 'openai_chat', 'gpt-4o-mini', 'ftp://invalid.example',
+            'v1.0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') $q$);
+SELECT pg_temp.ok('valid singleton transcription settings save cleanly', $q$
+    INSERT INTO document_transcription_settings (enabled, provider, adapter, model, api_key_sealed, concurrency, version, updated_by_actor_id)
+    VALUES (true, 'openai', 'openai_chat', 'gpt-4o-mini',
+            'v1.0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 4, 2,
+            '00000000-0000-0000-0000-000000000032') $q$);
+SELECT pg_temp.fails('only one transcription settings row is allowed', '23505', $q$
+    INSERT INTO document_transcription_settings (singleton, enabled) VALUES (true, false) $q$);
+SELECT pg_temp.fails('unknown provider is rejected', '23514', $q$
+    UPDATE document_transcription_settings SET provider = 'google', adapter = 'gemini' $q$);
+SELECT pg_temp.ok('gemini, glm and anthropic adapter IDs match the runtime contract', $q$
+    UPDATE document_transcription_settings
+    SET provider = 'gemini', adapter = 'gemini', model = 'gemini-2.5-flash';
+    UPDATE document_transcription_settings
+    SET provider = 'glm', adapter = 'openai_chat', model = 'glm-4.5v';
+    UPDATE document_transcription_settings
+    SET provider = 'anthropic', adapter = 'anthropic', model = 'claude-3-5-sonnet-latest' $q$);
+
+INSERT INTO document (id, course_id, kind, title)
+VALUES ('00000000-0000-0000-0000-0000000036e1', '00000000-0000-0000-0000-000000000041', 'material', 'Transcription test');
+INSERT INTO document_version (id, document_id, seq, author_member_id)
+VALUES ('00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036e1', 1, '00000000-0000-0000-0000-000000000051');
+INSERT INTO document_version_file (id, version_id, document_id, position, filename, storage_key, content_type, byte_size)
+VALUES ('00000000-0000-0000-0000-0000000036d1', '00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036e1', 1, 'slides.pdf', 'k/36d1', 'application/pdf', 10);
+
+SELECT pg_temp.fails('failed job requires an error_code', '23514', $q$
+    INSERT INTO document_transcription_job (version_id, file_id, course_id, document_id, filename, media_type, byte_size,
+                                            state, attempts, started_at, heartbeat_at, finished_at)
+    VALUES ('00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036d1',
+            '00000000-0000-0000-0000-000000000041', '00000000-0000-0000-0000-0000000036e1',
+            'slides.pdf', 'application/pdf', 10, 'failed', 1, now(), now(), now()) $q$);
+SELECT pg_temp.fails('running job cannot carry finished_at', '23514', $q$
+    INSERT INTO document_transcription_job (version_id, file_id, course_id, document_id, filename, media_type, byte_size,
+                                            state, attempts, started_at, heartbeat_at, finished_at)
+    VALUES ('00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036d1',
+            '00000000-0000-0000-0000-000000000041', '00000000-0000-0000-0000-0000000036e1',
+            'slides.pdf', 'application/pdf', 10, 'running', 1, now(), now(), now()) $q$);
+SELECT pg_temp.ok('valid succeeded job and built-in worker text claim without credential_id succeed', $q$
+    INSERT INTO document_transcription_job (version_id, file_id, course_id, document_id, filename, media_type, byte_size,
+                                            state, attempts, provider, model, pages, chunks, input_tokens, output_tokens,
+                                            started_at, heartbeat_at, finished_at)
+    VALUES ('00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036d1',
+            '00000000-0000-0000-0000-000000000041', '00000000-0000-0000-0000-0000000036e1',
+            'slides.pdf', 'application/pdf', 10, 'succeeded', 1, 'openai', 'gpt-4o-mini', 3, 1, 100, 50,
+            now(), now(), now());
+    UPDATE document_version_text
+    SET status = 'working', lease_id = gen_random_uuid(), claimed_at = now(),
+        claimed_until = now() + interval '10 minutes', claimed_by_credential_id = NULL, attempts = 1
+    WHERE version_id = '00000000-0000-0000-0000-0000000036f1'
+      AND file_id = '00000000-0000-0000-0000-0000000036d1' $q$);
+
 \o
 ROLLBACK;
 \echo 'All checks passed.'

@@ -374,6 +374,49 @@ type DocumentSearchPassage struct {
 	UpdatedAt    time.Time
 }
 
+type DocumentTranscriptionJob struct {
+	ID              uuid.UUID
+	VersionID       uuid.UUID
+	FileID          uuid.UUID
+	CourseID        uuid.UUID
+	DocumentID      uuid.UUID
+	Filename        string
+	MediaType       string
+	ByteSize        int64
+	State           string
+	Attempts        int32
+	Provider        *string
+	Model           *string
+	Pages           *int32
+	Chunks          *int32
+	InputTokens     int64
+	OutputTokens    int64
+	ReasoningTokens int64
+	ErrorCode       *string
+	ErrorMessage    *string
+	StartedAt       time.Time
+	HeartbeatAt     time.Time
+	FinishedAt      *time.Time
+}
+
+type DocumentTranscriptionSetting struct {
+	Singleton        bool
+	Enabled          bool
+	Provider         *string
+	Adapter          *string
+	Model            *string
+	BaseUrl          *string
+	Region           *string
+	ApiKeySealed     *string
+	MaxOutputTokens  *int32
+	Temperature      *float64
+	ReasoningEffort  *string
+	Concurrency      int32
+	Version          int64
+	UpdatedByActorID *uuid.UUID
+	UpdatedAt        time.Time
+}
+
 type DocumentVersion struct {
 	ID              uuid.UUID
 	DocumentID      uuid.UUID
