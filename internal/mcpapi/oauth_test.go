@@ -1,6 +1,8 @@
 package mcpapi_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/AIShie-Education/AIShie-Core/internal/auth"
 	"github.com/AIShie-Education/AIShie-Core/internal/db"
@@ -182,5 +186,92 @@ func TestMCPOAuthRotationRevocationAgentSuspensionAndExpiry(t *testing.T) {
 	f.c.MustCall(f.c.Root, "oauth_client.revoke", m{"agent_id": f.c.Grader, "client_id": f.client.Client.ClientID}, "mcp-oauth-revoke")
 	if status, _, body := f.post(t, access, oauthInitialize); status != 401 {
 		t.Fatalf("revoked client token: %d %s", status, body)
+	}
+}
+
+func TestMCPOAuth21PreRegisteredConfidentialAndRefreshFlow(t *testing.T) {
+	f := newOAuthMCP(t)
+	created := testkit.Result[tools.OAuthClientSecretOut](t, f.c.MustCall(f.c.Root, "oauth_client.create", m{
+		"agent_id":      f.c.Grader,
+		"label":         "Gemini Enterprise",
+		"scopes":        []string{"mcp.read", "mcp.write"},
+		"redirect_uris": []string{"https://vertexaisearch.cloud.google.com/oauth-redirect"},
+	}, "mcp-oauth21-create"))
+
+	verifier := "mcp-e2e-oauth21-pkce-verifier-0123456789-abcdef"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	sess, err := auth.NewAuthenticator(f.c.Pool, time.Hour).StartSession(t.Context(), f.c.Root, "password login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authBody, _ := json.Marshal(map[string]any{
+		"approve": true, "response_type": "code",
+		"client_id":             created.Client.ClientID.String(),
+		"redirect_uri":          "https://vertexaisearch.cloud.google.com/oauth-redirect",
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+		"scope":                 "mcp.read mcp.write",
+		"resource":              oauthMCPIssuer + "/mcp",
+		"scopes":                []string{"mcp.read"},
+	})
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/oauth/authorize", strings.NewReader(string(authBody)))
+	req.Header.Set("Authorization", "Bearer "+sess.Token)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var authOut struct {
+		RedirectTo string `json:"redirect_to"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&authOut); err != nil || res.StatusCode != 200 {
+		t.Fatalf("authorize: %d %v", res.StatusCode, err)
+	}
+	parsed, _ := url.Parse(authOut.RedirectTo)
+	code := parsed.Query().Get("code")
+
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {created.Client.ClientID.String()},
+		"client_secret": {created.ClientSecret},
+		"code":          {code},
+		"redirect_uri":  {"https://vertexaisearch.cloud.google.com/oauth-redirect"},
+		"code_verifier": {verifier},
+		"resource":      {oauthMCPIssuer + "/mcp"},
+	}
+	tReq, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/oauth/token", strings.NewReader(form.Encode()))
+	tReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tRes, err := http.DefaultClient.Do(tReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tRes.Body.Close()
+	var tokOut struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		Scope        string `json:"scope"`
+	}
+	if err := json.NewDecoder(tRes.Body).Decode(&tokOut); err != nil || tRes.StatusCode != 200 {
+		t.Fatalf("exchange: %d %v", tRes.StatusCode, err)
+	}
+	if tokOut.Scope != "mcp.read" || !strings.HasPrefix(tokOut.RefreshToken, "aisor_") {
+		t.Fatalf("token payload: %+v", tokOut)
+	}
+
+	// Read succeeds; write refused by granted scope intersection.
+	if status, _, body := f.post(t, tokOut.AccessToken, oauthInitialize); status != 200 {
+		t.Fatalf("MCP initialize with OAuth 2.1 token: %d %s", status, body)
+	}
+	if status, _, _ := f.post(t, tokOut.AccessToken, f.gradeCall(uuid.NewString())); status != 403 {
+		t.Fatalf("read-only OAuth 2.1 grant was not refused 403 on write: %d", status)
+	}
+
+	// Revoke via oauth_client.revoke stops future access immediately.
+	f.c.MustCall(f.c.Root, "oauth_client.revoke", m{"agent_id": f.c.Grader, "client_id": created.Client.ClientID}, "mcp-oauth21-revoke")
+	if status, _, _ := f.post(t, tokOut.AccessToken, oauthInitialize); status != 401 {
+		t.Fatalf("revoked OAuth 2.1 client still worked on /mcp: %d", status)
 	}
 }

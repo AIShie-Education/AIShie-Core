@@ -2,12 +2,14 @@ package httpapi_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -59,13 +61,21 @@ func (f *oauthHTTP) token(t *testing.T, basic bool, id, secret, body string) (ra
 	return res, decoded, string(raw)
 }
 
-func TestOAuthMetadataAndNoAnonymousRegistration(t *testing.T) {
+func TestOAuthMetadataAndCorsHeaders(t *testing.T) {
 	f := newOAuthHTTP(t, nil, nil)
 	authz := f.do(nil, "GET", "/.well-known/oauth-authorization-server", "", nil)
-	if authz.Status != 200 || authz.str("issuer") != oauthIssuer || authz.str("token_endpoint") != oauthIssuer+"/v1/oauth/token" ||
-		strings.Contains(authz.Raw, "registration_endpoint") || strings.Contains(authz.Raw, "authorization_endpoint") ||
-		!strings.Contains(authz.Raw, "client_credentials") || !strings.Contains(authz.Raw, "client_secret_basic") ||
-		!strings.Contains(authz.Raw, "client_secret_post") {
+	if authz.Status != 200 || authz.str("issuer") != oauthIssuer ||
+		authz.str("authorization_endpoint") != oauthIssuer+"/oauth/authorize" ||
+		authz.str("token_endpoint") != oauthIssuer+"/v1/oauth/token" ||
+		authz.str("registration_endpoint") != oauthIssuer+"/v1/oauth/register" ||
+		authz.str("revocation_endpoint") != oauthIssuer+"/v1/oauth/revoke" ||
+		!strings.Contains(authz.Raw, `"S256"`) ||
+		!strings.Contains(authz.Raw, `"authorization_code"`) ||
+		!strings.Contains(authz.Raw, `"refresh_token"`) ||
+		!strings.Contains(authz.Raw, `"client_credentials"`) ||
+		!strings.Contains(authz.Raw, `"none"`) ||
+		!strings.Contains(authz.Raw, `"client_secret_basic"`) ||
+		!strings.Contains(authz.Raw, `"client_secret_post"`) {
 		t.Fatalf("authorization-server metadata: %d %s", authz.Status, authz.Raw)
 	}
 	resource := f.do(nil, "GET", "/.well-known/oauth-protected-resource", "", nil)
@@ -74,8 +84,10 @@ func TestOAuthMetadataAndNoAnonymousRegistration(t *testing.T) {
 		!strings.Contains(resource.Raw, "mcp.write") {
 		t.Fatalf("protected-resource metadata: %d %s", resource.Status, resource.Raw)
 	}
-	if registered := f.do(nil, "POST", "/v1/oauth/register", "", m{"client_name": "anonymous"}); registered.Status != http.StatusNotFound {
-		t.Fatalf("anonymous registration exists: %d %s", registered.Status, registered.Raw)
+	res, _ := f.raw("OPTIONS", f.srv.URL+"/v1/oauth/token", "", nil,
+		"Origin", "https://gemini.google.com", "Access-Control-Request-Method", "POST")
+	if res.StatusCode != http.StatusNoContent || res.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("CORS preflight: %d %v", res.StatusCode, res.Header)
 	}
 }
 
@@ -112,7 +124,8 @@ func TestOAuthTokenClientAuthenticationResourceAndScope(t *testing.T) {
 		name, body, want string
 		status           int
 	}{
-		{"wrong grant", "grant_type=authorization_code", "unsupported_grant_type", 400},
+		{"wrong grant", "grant_type=password", "unsupported_grant_type", 400},
+		{"authorization code missing fields", "grant_type=authorization_code", "invalid_request", 400},
 		{"wrong resource", "grant_type=client_credentials&resource=https%3A%2F%2Felsewhere.example%2Fmcp", "invalid_grant", 400},
 		{"scope escalation", "grant_type=client_credentials&scope=course.admin", "invalid_scope", 400},
 		{"duplicate scope value", "grant_type=client_credentials&scope=mcp.read+mcp.read", "invalid_scope", 400},
@@ -219,5 +232,124 @@ func TestOAuthTokenRejectsWrongContentTypeAndConflictingCredentials(t *testing.T
 	res, body, _ := f.token(t, true, id, "different", form)
 	if res.StatusCode != 400 || body["error"] != "invalid_request" {
 		t.Fatalf("conflicting client credentials: %d %v", res.StatusCode, body)
+	}
+}
+
+func httpPKCEChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func TestOAuth21DynamicRegistrationAuthorizeExchangeRefreshAndRevokeHTTP(t *testing.T) {
+	f := newOAuthHTTP(t, nil, nil)
+	satoSession := f.tokenFor(f.c.Sato)
+	agentToken := f.tokenFor(f.agent)
+
+	// RFC 7591 Dynamic Client Registration (public client + unknown optional fields ignored).
+	res, raw := f.raw("POST", f.srv.URL+"/v1/oauth/register", "application/json", []byte(`{
+		"client_name": "Gemini CLI",
+		"redirect_uris": ["http://127.0.0.1/callback"],
+		"token_endpoint_auth_method": "none",
+		"software_id": "gemini-cli"
+	}`))
+	if res.StatusCode != http.StatusCreated || strings.Contains(string(raw), "client_secret\"") {
+		t.Fatalf("DCR response: %d %s", res.StatusCode, raw)
+	}
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	if err := json.Unmarshal(raw, &reg); err != nil || reg.ClientID == "" {
+		t.Fatalf("decode DCR: %v %s", err, raw)
+	}
+
+	// Non-session credentials (e.g. an agent's ais_ API token) cannot access /v1/oauth/authorize.
+	verifier := "http-pkce-verifier-with-plenty-of-characters-012345"
+	challenge := httpPKCEChallenge(verifier)
+	redirectURI := "http://127.0.0.1:41234/callback"
+	qs := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {"mcp.read mcp.write"},
+		"state":                 {"s1"},
+		"resource":              {oauthIssuer + "/mcp"},
+	}
+	if denied := f.do(nil, "GET", "/v1/oauth/authorize?"+qs.Encode(), agentToken, nil); denied.Status != http.StatusForbidden {
+		t.Fatalf("agent API token reached authorize: %d %s", denied.Status, denied.Raw)
+	}
+
+	// Signed-in human owner previews authorization & eligible MCP agents.
+	preview := f.do(nil, "GET", "/v1/oauth/authorize?"+qs.Encode(), satoSession, nil)
+	if preview.Status != http.StatusOK || !strings.Contains(preview.Raw, f.agent.String()) || !strings.Contains(preview.Raw, "Gemini CLI") {
+		t.Fatalf("authorize preview: %d %s", preview.Status, preview.Raw)
+	}
+
+	// Deny returns access_denied redirect to the registered callback.
+	denied := f.do(nil, "POST", "/v1/oauth/authorize", satoSession, m{
+		"approve": false, "response_type": "code", "client_id": reg.ClientID, "redirect_uri": redirectURI,
+		"code_challenge": challenge, "code_challenge_method": "S256", "state": "s1",
+	})
+	if denied.Status != http.StatusOK || !strings.Contains(denied.str("redirect_to"), "error=access_denied") {
+		t.Fatalf("authorize deny: %d %s", denied.Status, denied.Raw)
+	}
+
+	// Approve returns single-use authorization code.
+	approved := f.do(nil, "POST", "/v1/oauth/authorize", satoSession, m{
+		"approve": true, "response_type": "code", "client_id": reg.ClientID, "redirect_uri": redirectURI,
+		"code_challenge": challenge, "code_challenge_method": "S256", "scope": "mcp.read mcp.write",
+		"state": "s1", "resource": oauthIssuer + "/mcp", "agent_id": f.agent.String(), "scopes": []string{"mcp.read", "mcp.write"},
+	})
+	if approved.Status != http.StatusOK {
+		t.Fatalf("authorize approve: %d %s", approved.Status, approved.Raw)
+	}
+	redirected, _ := url.Parse(approved.str("redirect_to"))
+	code := redirected.Query().Get("code")
+	if !strings.HasPrefix(code, "aisoa_") {
+		t.Fatalf("missing auth code in redirect: %s", approved.str("redirect_to"))
+	}
+
+	// Exchange authorization code for access + refresh tokens.
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {oauthIssuer + "/mcp"},
+	}
+	tokRes, tokBody, tokRaw := f.token(t, false, "", "", form.Encode())
+	access, _ := tokBody["access_token"].(string)
+	refresh, _ := tokBody["refresh_token"].(string)
+	if tokRes.StatusCode != http.StatusOK || !strings.HasPrefix(access, "aiso_") || !strings.HasPrefix(refresh, "aisor_") {
+		t.Fatalf("code exchange: %d %s", tokRes.StatusCode, tokRaw)
+	}
+
+	// Refresh rotation returns fresh tokens.
+	rForm := url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {reg.ClientID},
+		"refresh_token": {refresh},
+		"resource":      {oauthIssuer + "/mcp"},
+	}
+	rRes, rBody, rRaw := f.token(t, false, "", "", rForm.Encode())
+	access2, _ := rBody["access_token"].(string)
+	refresh2, _ := rBody["refresh_token"].(string)
+	if rRes.StatusCode != http.StatusOK || !strings.HasPrefix(access2, "aiso_") || refresh2 == refresh {
+		t.Fatalf("refresh: %d %s", rRes.StatusCode, rRaw)
+	}
+	if _, err := f.service.Authenticate(t.Context(), access2); err != nil {
+		t.Fatalf("authenticate refreshed token: %v", err)
+	}
+
+	// RFC 7009 revocation invalidates the grant immediately.
+	revForm := url.Values{"client_id": {reg.ClientID}, "token": {refresh2}}
+	revRes, revRaw := f.raw("POST", f.srv.URL+"/v1/oauth/revoke", "application/x-www-form-urlencoded", []byte(revForm.Encode()))
+	if revRes.StatusCode != http.StatusOK {
+		t.Fatalf("revoke: %d %s", revRes.StatusCode, revRaw)
+	}
+	if _, err := f.service.Authenticate(t.Context(), access2); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("refreshed token survived RFC 7009 revoke: %v", err)
 	}
 }

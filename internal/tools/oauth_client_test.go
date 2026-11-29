@@ -1,7 +1,10 @@
 package tools_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -139,4 +142,79 @@ func TestOAuthClientScopeValidationRecordsNothing(t *testing.T) {
 	if len(created.Client.Scopes) != 1 || created.Client.Scopes[0] != "mcp.write" {
 		t.Fatalf("write-only client: %+v", created)
 	}
+}
+
+func TestOAuth21ClientsRedirectValidationAndDCRGrantRevocation(t *testing.T) {
+	b := build(t)
+	agent := b.agent(t, b.yuki, "Gemini MCP Agent")
+
+	// Reject bad redirect_uri and public client without redirect_uris before recording actions.
+	b.try(t, b.yuki, "oauth_client.create", m{
+		"agent_id": agent, "label": "Insecure", "redirect_uris": []string{"http://example.com/cb"},
+	}, apperr.InvalidArgument)
+	b.try(t, b.yuki, "oauth_client.create", m{
+		"agent_id": agent, "label": "No callbacks", "public": true,
+	}, apperr.InvalidArgument)
+
+	// Confidential pre-registered OAuth 2.1 client with redirect URI.
+	conf := testkit.Result[tools.OAuthClientSecretOut](t, b.do(t, b.yuki, "oauth_client.create", m{
+		"agent_id":      agent,
+		"label":         "Gemini Enterprise",
+		"scopes":        []string{"mcp.read", "mcp.write"},
+		"redirect_uris": []string{"https://vertexaisearch.cloud.google.com/oauth-redirect"},
+	}))
+	if conf.ClientSecret == "" || len(conf.Client.RedirectURIs) != 1 || conf.Client.GrantTypes[0] != "authorization_code" {
+		t.Fatalf("confidential OAuth 2.1 client: %+v", conf)
+	}
+
+	// Public client has no secret and cannot rotate.
+	pub := testkit.Result[tools.OAuthClientSecretOut](t, b.do(t, b.yuki, "oauth_client.create", m{
+		"agent_id": agent, "label": "Public CLI", "public": true,
+		"redirect_uris": []string{"http://127.0.0.1/callback"},
+	}))
+	if pub.ClientSecret != "" || pub.Client.TokenEndpointAuthMethod != "none" {
+		t.Fatalf("public OAuth 2.1 client: %+v", pub)
+	}
+	b.try(t, b.yuki, "oauth_client.rotate", m{"agent_id": agent, "client_id": pub.Client.ClientID}, apperr.FailedPrecondition)
+
+	// Dynamic client grant appears in oauth_client.list and can be revoked by grant_id.
+	svc := oauth.NewService(b.Pool)
+	reg, err := svc.RegisterDynamicClient(t.Context(), oauth.RegisterInput{
+		ClientName: "Claude Desktop", RedirectURIs: []string{"https://claude.ai/api/mcp/auth_callback"},
+		TokenEndpointAuthMethod: oauth.AuthMethodNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := "tools-grant-revocation-verifier-0123456789-abcdef"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	q := oauth.AuthorizeQuery{
+		ResponseType: "code", ClientID: reg.ClientID, RedirectURI: reg.RedirectURIs[0],
+		CodeChallenge: challenge, CodeChallengeMethod: "S256", Scope: "mcp.read",
+	}
+	redirected, err := svc.CreateAuthorizationCode(t.Context(), b.yuki, false, oauth.AuthorizeDecision{
+		Query: q, Approve: true, AgentID: &agent, Scopes: []string{oauth.ScopeRead},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _ := url.Parse(redirected)
+	grant, err := svc.ExchangeAuthorizationCode(t.Context(), oauth.CodeExchangeInput{
+		ClientID: reg.ClientID, Code: parsed.Query().Get("code"), RedirectURI: reg.RedirectURIs[0], CodeVerifier: verifier,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listed := testkit.Result[tools.OAuthClientListOut](t, b.do(t, b.yuki, "oauth_client.list", m{"agent_id": agent}))
+	if len(listed.Clients) != 2 || len(listed.Grants) != 1 || listed.Grants[0].ClientLabel != "Claude Desktop" || listed.Grants[0].RevokedAt != nil {
+		t.Fatalf("unexpected list output: %+v", listed)
+	}
+	b.do(t, b.yuki, "oauth_client.revoke", m{"agent_id": agent, "client_id": listed.Grants[0].GrantID})
+	if _, err := svc.Authenticate(t.Context(), grant.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("grant token survived revoke: %v", err)
+	}
+	// Second revoke reports NotFound.
+	b.try(t, b.yuki, "oauth_client.revoke", m{"agent_id": agent, "client_id": listed.Grants[0].GrantID}, apperr.NotFound)
 }

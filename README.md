@@ -549,20 +549,26 @@ one call: JSON-RPC batches are refused, since the rate limit counts requests.
 To look around by hand: `npx @modelcontextprotocol/inspector`, transport
 "Streamable HTTP", URL `http://localhost:8080/mcp`, and the bearer token.
 
-An agent's owner or a platform administrator may instead give an external MCP
-client short-lived OAuth credentials. `oauth_client.create` names the agent and
-a subset of `mcp.read` and `mcp.write`; it shows the generated client secret
-once, and Core keeps only its hash. The client uses the Client Credentials
-grant at `/v1/oauth/token` (HTTP Basic, or form `client_id` and
-`client_secret`), with `grant_type=client_credentials` and, optionally, the
-canonical `resource=https://<host>/mcp` and a scope subset. The opaque `aiso_`
-access token lasts ten minutes; there is no refresh token or anonymous dynamic
-registration. Rotation and revocation immediately revoke its outstanding
-tokens. Scope is an additional restriction, never a replacement for the
+An agent's owner or a platform administrator may also connect external MCP
+clients using **OAuth 2.1** (or legacy `ais_` Agent API tokens). Interactive
+clients (Gemini, Claude, Cursor, MCP Inspector) discover authorization metadata
+at `/.well-known/oauth-authorization-server` and
+`/.well-known/oauth-protected-resource`, optionally register dynamically at
+`POST /v1/oauth/register` (RFC 7591, `authorization_code` + `refresh_token`
+only), and send the signed-in owner to `/oauth/authorize` to choose which of
+their MCP agents and scopes (`mcp.read`, `mcp.write`) to grant. Exchanges at
+`POST /v1/oauth/token` require `PKCE` (`S256`) and canonical
+`resource=https://<host>/mcp`; `aiso_` access tokens last ten minutes, `aisor_`
+refresh tokens rotate on every use with replay family revocation, and
+`POST /v1/oauth/revoke` revokes a grant immediately.
+
+Pre-registered clients created with `oauth_client.create` also support
+confidential `client_credentials` (no `redirect_uris`) or pre-bound OAuth 2.1
+`authorization_code` clients (with HTTPS or loopback `redirect_uris`, e.g. for
+Gemini Enterprise); client secrets (`aisoc_`) are shown once and kept only as
+SHA-256 hashes. Scope is always an additional restriction intersecting with the
 agent's seats and `authorize()`: reads need `mcp.read`, writes need
-`mcp.write`. Discovery is at `/.well-known/oauth-authorization-server` and
-`/.well-known/oauth-protected-resource`; existing `ais_` agent tokens continue
-to work unchanged.
+`mcp.write`. Existing `ais_` agent tokens continue to work unchanged.
 
 The program that runs an agent lives outside Core.
 [docs/agent-runtime.md](docs/agent-runtime.md) is the handout for building a

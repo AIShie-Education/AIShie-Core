@@ -2,7 +2,10 @@ package oauth_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -93,8 +96,12 @@ func newOAuthWorld(t *testing.T) *oauthWorld {
 		t.Fatal(err)
 	}
 	client := ids.New()
-	if err := w.Q.InsertOAuthClient(context.Background(), dbq.InsertOAuthClientParams{ID: client, AgentActorID: agent,
-		Label: "Test client", SecretHash: secret.Hash, Scopes: []string{oauth.ScopeRead, oauth.ScopeWrite}, CreatedAt: now}); err != nil {
+	if err := w.Q.InsertOAuthClient(context.Background(), dbq.InsertOAuthClientParams{
+		ID: client, AgentActorID: &agent, Label: "Test client", SecretHash: &secret.Hash,
+		Scopes: []string{oauth.ScopeRead, oauth.ScopeWrite}, RedirectUris: []string{},
+		GrantTypes: []string{oauth.GrantClientCredentials}, TokenEndpointAuthMethod: oauth.AuthMethodClientSecretBasic,
+		CreatedAt: now,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	svc := oauth.NewService(w.Pool)
@@ -180,7 +187,7 @@ func TestRotationAndIssueSerializeWithoutLeavingAnOldTokenValid(t *testing.T) {
 			rotatedDone <- db.InTx(ctx, w.Pool, func(tx pgx.Tx) error {
 				q := dbq.New(tx)
 				if _, err := q.RotateOAuthClientSecret(ctx, dbq.RotateOAuthClientSecretParams{ID: w.client,
-					AgentActorID: w.agent, SecretHash: rotated.Hash, RotatedAt: &w.now}); err != nil {
+					AgentActorID: &w.agent, SecretHash: &rotated.Hash, RotatedAt: &w.now}); err != nil {
 					return err
 				}
 				return q.RevokeOAuthAccessTokensForClient(ctx, dbq.RevokeOAuthAccessTokensForClientParams{
@@ -210,5 +217,205 @@ func TestRotationAndIssueSerializeWithoutLeavingAnOldTokenValid(t *testing.T) {
 		if _, err := w.service.Authenticate(ctx, next.Value); err != nil {
 			t.Fatalf("new token %d: %v", i, err)
 		}
+	}
+}
+
+func pkcePair(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func TestRedirectURIAndPKCEValidation(t *testing.T) {
+	good := []string{
+		"https://vertexaisearch.cloud.google.com/oauth-redirect",
+		"http://127.0.0.1/callback",
+		"http://[::1]:4321/cb",
+		"http://localhost:8080/oauth",
+	}
+	if got, err := oauth.ValidateRedirectURIs(good); err != nil || len(got) != len(good) {
+		t.Fatalf("valid redirect URIs rejected: %v %v", got, err)
+	}
+	for _, bad := range []string{
+		"",
+		"http://example.com/cb",
+		"javascript:alert(1)",
+		"https://app.example/cb#frag",
+		"https://user:pass@app.example/cb",
+	} {
+		if _, err := oauth.ValidateRedirectURI(bad); !errors.Is(err, oauth.ErrInvalidRedirectURI) {
+			t.Errorf("bad redirect URI %q accepted: %v", bad, err)
+		}
+	}
+	if !oauth.MatchRedirectURI("http://127.0.0.1:54321/callback", []string{"http://127.0.0.1/callback"}) {
+		t.Fatal("loopback ephemeral port did not match portless registration")
+	}
+	if oauth.MatchRedirectURI("http://127.0.0.1:54321/callback", []string{"http://127.0.0.1:9999/callback"}) {
+		t.Fatal("loopback wrong port matched explicit registered port")
+	}
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789._~-ABCDE"
+	challenge := pkcePair(verifier)
+	if !oauth.VerifyPKCES256(verifier, challenge) || oauth.VerifyPKCES256(verifier+"x", challenge) {
+		t.Fatal("PKCE S256 verification failed")
+	}
+}
+
+func TestOAuth21AuthorizationCodePKCERefreshRotationAndReplayRevocation(t *testing.T) {
+	w := newOAuthWorld(t)
+	ctx := context.Background()
+	canonical := "https://lms.example.edu/mcp"
+
+	reg, err := w.service.RegisterDynamicClient(ctx, oauth.RegisterInput{
+		ClientName:              "Gemini CLI",
+		RedirectURIs:            []string{"http://127.0.0.1/callback"},
+		TokenEndpointAuthMethod: oauth.AuthMethodNone,
+	})
+	if err != nil || reg.ClientSecret != "" || reg.TokenEndpointAuthMethod != oauth.AuthMethodNone {
+		t.Fatalf("register public DCR: %+v %v", reg, err)
+	}
+	if _, err := w.service.RegisterDynamicClient(ctx, oauth.RegisterInput{
+		ClientName:   "Disallowed M2M",
+		RedirectURIs: []string{"https://app.example/cb"},
+		GrantTypes:   []string{oauth.GrantClientCredentials},
+	}); !errors.Is(err, oauth.ErrInvalidClientMetadata) {
+		t.Fatalf("DCR accepted client_credentials: %v", err)
+	}
+
+	verifier := "verifier-with-enough-entropy-0123456789-abcdef"
+	challenge := pkcePair(verifier)
+	redirectURI := "http://127.0.0.1:51234/callback"
+	q := oauth.AuthorizeQuery{
+		ResponseType: "code", ClientID: reg.ClientID, RedirectURI: redirectURI,
+		CodeChallenge: challenge, CodeChallengeMethod: "S256",
+		Scope: "mcp.read mcp.write", State: "xyz", Resource: canonical,
+	}
+	preview, err := w.service.InspectAuthorization(ctx, w.owner, false, q, canonical)
+	if err != nil || preview.BoundAgent != nil || len(preview.EligibleAgents) != 1 || preview.EligibleAgents[0].ActorID != w.agent {
+		t.Fatalf("preview: %+v %v", preview, err)
+	}
+
+	otherHuman := w.Actor("human", "Other")
+	if _, err := w.service.CreateAuthorizationCode(ctx, otherHuman, false, oauth.AuthorizeDecision{
+		Query: q, Approve: true, AgentID: &w.agent, Scopes: []string{oauth.ScopeRead},
+	}, canonical); !errors.Is(err, oauth.ErrAccessDenied) {
+		t.Fatalf("non-owner authorized agent: %v", err)
+	}
+
+	redirected, err := w.service.CreateAuthorizationCode(ctx, w.owner, false, oauth.AuthorizeDecision{
+		Query: q, Approve: true, AgentID: &w.agent, Scopes: []string{oauth.ScopeRead, oauth.ScopeWrite},
+	}, canonical)
+	if err != nil {
+		t.Fatalf("authorize: %v", err)
+	}
+	parsed, _ := url.Parse(redirected)
+	code := parsed.Query().Get("code")
+	if !oauth.ShapedAuthCode(code) || parsed.Query().Get("state") != "xyz" {
+		t.Fatalf("unexpected redirect %q", redirected)
+	}
+
+	if _, err := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
+		ClientID: reg.ClientID, Code: code, RedirectURI: redirectURI, CodeVerifier: "wrong-verifier-0123456789-0123456789-0123456789", Resource: canonical,
+	}, canonical); !errors.Is(err, oauth.ErrInvalidGrant) {
+		t.Fatalf("wrong PKCE verifier accepted: %v", err)
+	}
+
+	grant1, err := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
+		ClientID: reg.ClientID, Code: code, RedirectURI: redirectURI, CodeVerifier: verifier, Resource: canonical,
+	}, canonical)
+	if err != nil || !oauth.ShapedAccessToken(grant1.AccessToken) || !oauth.ShapedRefreshToken(grant1.RefreshToken) {
+		t.Fatalf("code exchange: %+v %v", grant1, err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant1.AccessToken); err != nil {
+		t.Fatalf("authenticate exchanged token: %v", err)
+	}
+
+	// Rotating refresh token works once.
+	grant2, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: reg.ClientID, RefreshToken: grant1.RefreshToken, Resource: canonical,
+	}, canonical)
+	if err != nil || grant2.AccessToken == grant1.AccessToken || grant2.RefreshToken == grant1.RefreshToken {
+		t.Fatalf("refresh rotation: %+v %v", grant2, err)
+	}
+
+	// Replaying the already-used authorization code revokes the whole grant family!
+	if _, err := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
+		ClientID: reg.ClientID, Code: code, RedirectURI: redirectURI, CodeVerifier: verifier, Resource: canonical,
+	}, canonical); !errors.Is(err, oauth.ErrInvalidGrant) {
+		t.Fatalf("code replay: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant2.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("access token survived code replay revocation: %v", err)
+	}
+	if _, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: reg.ClientID, RefreshToken: grant2.RefreshToken, Resource: canonical,
+	}, canonical); !errors.Is(err, oauth.ErrInvalidGrant) {
+		t.Fatalf("refresh token survived code replay revocation: %v", err)
+	}
+}
+
+func TestRefreshTokenReplayRevokesGrantFamilyAndRFC7009Revoke(t *testing.T) {
+	w := newOAuthWorld(t)
+	ctx := context.Background()
+	canonical := "https://lms.example.edu/mcp"
+
+	reg, err := w.service.RegisterDynamicClient(ctx, oauth.RegisterInput{
+		ClientName:              "Gemini Enterprise",
+		RedirectURIs:            []string{"https://vertexaisearch.cloud.google.com/oauth-redirect"},
+		TokenEndpointAuthMethod: oauth.AuthMethodClientSecretPost,
+	})
+	if err != nil || reg.ClientSecret == "" {
+		t.Fatalf("register confidential DCR: %+v %v", reg, err)
+	}
+	verifier := "confidential-pkce-verifier-0123456789-abcdef-ghijk"
+	q := oauth.AuthorizeQuery{
+		ResponseType: "code", ClientID: reg.ClientID,
+		RedirectURI:   "https://vertexaisearch.cloud.google.com/oauth-redirect",
+		CodeChallenge: pkcePair(verifier), CodeChallengeMethod: "S256",
+		Scope: "mcp.read", Resource: canonical,
+	}
+	redirected, err := w.service.CreateAuthorizationCode(ctx, w.owner, false, oauth.AuthorizeDecision{
+		Query: q, Approve: true, AgentID: &w.agent, Scopes: []string{oauth.ScopeRead},
+	}, canonical)
+	if err != nil {
+		t.Fatalf("authorize: %v", err)
+	}
+	parsed, _ := url.Parse(redirected)
+	grant1, err := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
+		ClientID: reg.ClientID, Secret: reg.ClientSecret, Code: parsed.Query().Get("code"),
+		RedirectURI: q.RedirectURI, CodeVerifier: verifier, Resource: canonical,
+	}, canonical)
+	if err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	grant2, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: reg.ClientID, Secret: reg.ClientSecret, RefreshToken: grant1.RefreshToken, Resource: canonical,
+	}, canonical)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	// Replay grant1.RefreshToken -> revokes grant2 too!
+	if _, err := w.service.RefreshAccessToken(ctx, oauth.RefreshInput{
+		ClientID: reg.ClientID, Secret: reg.ClientSecret, RefreshToken: grant1.RefreshToken, Resource: canonical,
+	}, canonical); !errors.Is(err, oauth.ErrInvalidGrant) {
+		t.Fatalf("refresh replay: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant2.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("access token survived refresh replay: %v", err)
+	}
+
+	// RFC 7009 revoke on a fresh grant.
+	q2 := q
+	redirected2, _ := w.service.CreateAuthorizationCode(ctx, w.owner, false, oauth.AuthorizeDecision{
+		Query: q2, Approve: true, AgentID: &w.agent, Scopes: []string{oauth.ScopeRead},
+	}, canonical)
+	p2, _ := url.Parse(redirected2)
+	grant3, _ := w.service.ExchangeAuthorizationCode(ctx, oauth.CodeExchangeInput{
+		ClientID: reg.ClientID, Secret: reg.ClientSecret, Code: p2.Query().Get("code"),
+		RedirectURI: q2.RedirectURI, CodeVerifier: verifier, Resource: canonical,
+	}, canonical)
+	if err := w.service.RevokeToken(ctx, reg.ClientID, reg.ClientSecret, grant3.RefreshToken); err != nil {
+		t.Fatalf("revoke refresh token: %v", err)
+	}
+	if _, err := w.service.Authenticate(ctx, grant3.AccessToken); !errors.Is(err, oauth.ErrInvalidToken) {
+		t.Fatalf("access token survived RFC 7009 revocation: %v", err)
 	}
 }

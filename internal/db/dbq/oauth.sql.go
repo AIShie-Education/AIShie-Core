@@ -12,6 +12,47 @@ import (
 	"github.com/google/uuid"
 )
 
+const getMCPAgentForAuthorize = `-- name: GetMCPAgentForAuthorize :one
+SELECT a.id, a.display_name, coalesce(a.hosting, '')::text AS hosting, a.status,
+       a.owner_actor_id, o.status AS owner_status,
+       (SELECT count(*) FROM course_member m
+         WHERE m.actor_id = a.id AND m.status = 'active'
+           AND (m.expires_at IS NULL OR m.expires_at > $1)) AS seats
+FROM actor a
+LEFT JOIN actor o ON o.id = a.owner_actor_id
+WHERE a.id = $2 AND a.kind = 'agent'
+`
+
+type GetMCPAgentForAuthorizeParams struct {
+	Now *time.Time
+	ID  uuid.UUID
+}
+
+type GetMCPAgentForAuthorizeRow struct {
+	ID           uuid.UUID
+	DisplayName  string
+	Hosting      string
+	Status       string
+	OwnerActorID *uuid.UUID
+	OwnerStatus  *string
+	Seats        int64
+}
+
+func (q *Queries) GetMCPAgentForAuthorize(ctx context.Context, arg GetMCPAgentForAuthorizeParams) (GetMCPAgentForAuthorizeRow, error) {
+	row := q.db.QueryRow(ctx, getMCPAgentForAuthorize, arg.Now, arg.ID)
+	var i GetMCPAgentForAuthorizeRow
+	err := row.Scan(
+		&i.ID,
+		&i.DisplayName,
+		&i.Hosting,
+		&i.Status,
+		&i.OwnerActorID,
+		&i.OwnerStatus,
+		&i.Seats,
+	)
+	return i, err
+}
+
 const getOAuthAccessTokenByHash = `-- name: GetOAuthAccessTokenByHash :one
 SELECT t.id, t.client_id, t.agent_actor_id, t.scopes, t.resource, t.created_at, t.expires_at,
        t.revoked_at, t.last_used_at, c.revoked_at AS client_revoked_at,
@@ -65,26 +106,84 @@ func (q *Queries) GetOAuthAccessTokenByHash(ctx context.Context, tokenHash strin
 	return i, err
 }
 
+const getOAuthClientByID = `-- name: GetOAuthClientByID :one
+SELECT c.id, c.agent_actor_id, c.label, c.scopes, c.redirect_uris, c.grant_types,
+       c.token_endpoint_auth_method, c.dynamic, c.revoked_at,
+       a.display_name AS agent_display_name, a.kind AS agent_kind, a.status AS agent_status,
+       coalesce(a.hosting, '')::text AS agent_hosting, a.owner_actor_id AS agent_owner_actor_id,
+       o.status AS agent_owner_status
+FROM oauth_client c
+LEFT JOIN actor a ON a.id = c.agent_actor_id
+LEFT JOIN actor o ON o.id = a.owner_actor_id
+WHERE c.id = $1
+`
+
+type GetOAuthClientByIDRow struct {
+	ID                      uuid.UUID
+	AgentActorID            *uuid.UUID
+	Label                   string
+	Scopes                  []string
+	RedirectUris            []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	Dynamic                 bool
+	RevokedAt               *time.Time
+	AgentDisplayName        *string
+	AgentKind               *string
+	AgentStatus             *string
+	AgentHosting            string
+	AgentOwnerActorID       *uuid.UUID
+	AgentOwnerStatus        *string
+}
+
+func (q *Queries) GetOAuthClientByID(ctx context.Context, id uuid.UUID) (GetOAuthClientByIDRow, error) {
+	row := q.db.QueryRow(ctx, getOAuthClientByID, id)
+	var i GetOAuthClientByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.AgentActorID,
+		&i.Label,
+		&i.Scopes,
+		&i.RedirectUris,
+		&i.GrantTypes,
+		&i.TokenEndpointAuthMethod,
+		&i.Dynamic,
+		&i.RevokedAt,
+		&i.AgentDisplayName,
+		&i.AgentKind,
+		&i.AgentStatus,
+		&i.AgentHosting,
+		&i.AgentOwnerActorID,
+		&i.AgentOwnerStatus,
+	)
+	return i, err
+}
+
 const getOAuthClientForAgent = `-- name: GetOAuthClientForAgent :one
-SELECT id, agent_actor_id, label, scopes, created_by_actor_id, created_at, rotated_at, revoked_at
+SELECT id, agent_actor_id, label, scopes, redirect_uris, grant_types, token_endpoint_auth_method, dynamic,
+       created_by_actor_id, created_at, rotated_at, revoked_at
 FROM oauth_client
 WHERE id = $1 AND agent_actor_id = $2
 `
 
 type GetOAuthClientForAgentParams struct {
 	ID           uuid.UUID
-	AgentActorID uuid.UUID
+	AgentActorID *uuid.UUID
 }
 
 type GetOAuthClientForAgentRow struct {
-	ID               uuid.UUID
-	AgentActorID     uuid.UUID
-	Label            string
-	Scopes           []string
-	CreatedByActorID *uuid.UUID
-	CreatedAt        time.Time
-	RotatedAt        *time.Time
-	RevokedAt        *time.Time
+	ID                      uuid.UUID
+	AgentActorID            *uuid.UUID
+	Label                   string
+	Scopes                  []string
+	RedirectUris            []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	Dynamic                 bool
+	CreatedByActorID        *uuid.UUID
+	CreatedAt               time.Time
+	RotatedAt               *time.Time
+	RevokedAt               *time.Time
 }
 
 func (q *Queries) GetOAuthClientForAgent(ctx context.Context, arg GetOAuthClientForAgentParams) (GetOAuthClientForAgentRow, error) {
@@ -95,6 +194,10 @@ func (q *Queries) GetOAuthClientForAgent(ctx context.Context, arg GetOAuthClient
 		&i.AgentActorID,
 		&i.Label,
 		&i.Scopes,
+		&i.RedirectUris,
+		&i.GrantTypes,
+		&i.TokenEndpointAuthMethod,
+		&i.Dynamic,
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.RotatedAt,
@@ -104,15 +207,16 @@ func (q *Queries) GetOAuthClientForAgent(ctx context.Context, arg GetOAuthClient
 }
 
 const insertOAuthAccessToken = `-- name: InsertOAuthAccessToken :exec
-INSERT INTO oauth_access_token (id, client_id, agent_actor_id, token_hash, scopes, resource, created_at, expires_at)
-VALUES ($1, $2, $3, $4, $5,
-        $6, $7, $8)
+INSERT INTO oauth_access_token (id, client_id, agent_actor_id, grant_id, token_hash, scopes, resource, created_at, expires_at)
+VALUES ($1, $2, $3, $4,
+        $5, $6, $7, $8, $9)
 `
 
 type InsertOAuthAccessTokenParams struct {
 	ID           uuid.UUID
 	ClientID     uuid.UUID
 	AgentActorID uuid.UUID
+	GrantID      *uuid.UUID
 	TokenHash    string
 	Scopes       []string
 	Resource     string
@@ -125,6 +229,7 @@ func (q *Queries) InsertOAuthAccessToken(ctx context.Context, arg InsertOAuthAcc
 		arg.ID,
 		arg.ClientID,
 		arg.AgentActorID,
+		arg.GrantID,
 		arg.TokenHash,
 		arg.Scopes,
 		arg.Resource,
@@ -134,25 +239,80 @@ func (q *Queries) InsertOAuthAccessToken(ctx context.Context, arg InsertOAuthAcc
 	return err
 }
 
+const insertOAuthAuthorizationCode = `-- name: InsertOAuthAuthorizationCode :exec
+INSERT INTO oauth_authorization_code (
+    id, client_id, agent_actor_id, authorized_by_actor_id, code_hash, redirect_uri,
+    scopes, resource, code_challenge, code_challenge_method, created_at, expires_at
+)
+VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7, $8,
+    $9, $10, $11, $12
+)
+`
+
+type InsertOAuthAuthorizationCodeParams struct {
+	ID                  uuid.UUID
+	ClientID            uuid.UUID
+	AgentActorID        uuid.UUID
+	AuthorizedByActorID uuid.UUID
+	CodeHash            string
+	RedirectUri         string
+	Scopes              []string
+	Resource            string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+}
+
+func (q *Queries) InsertOAuthAuthorizationCode(ctx context.Context, arg InsertOAuthAuthorizationCodeParams) error {
+	_, err := q.db.Exec(ctx, insertOAuthAuthorizationCode,
+		arg.ID,
+		arg.ClientID,
+		arg.AgentActorID,
+		arg.AuthorizedByActorID,
+		arg.CodeHash,
+		arg.RedirectUri,
+		arg.Scopes,
+		arg.Resource,
+		arg.CodeChallenge,
+		arg.CodeChallengeMethod,
+		arg.CreatedAt,
+		arg.ExpiresAt,
+	)
+	return err
+}
+
 const insertOAuthClient = `-- name: InsertOAuthClient :exec
 
-INSERT INTO oauth_client (id, agent_actor_id, label, secret_hash, scopes, created_by_actor_id, created_at)
-VALUES ($1, $2, $3, $4, $5,
-        $6, $7)
+INSERT INTO oauth_client (
+    id, agent_actor_id, label, secret_hash, scopes, redirect_uris,
+    grant_types, token_endpoint_auth_method, dynamic, created_by_actor_id, created_at
+)
+VALUES (
+    $1, $2, $3, $4, $5,
+    $6, $7, $8, $9,
+    $10, $11
+)
 `
 
 type InsertOAuthClientParams struct {
-	ID               uuid.UUID
-	AgentActorID     uuid.UUID
-	Label            string
-	SecretHash       string
-	Scopes           []string
-	CreatedByActorID *uuid.UUID
-	CreatedAt        time.Time
+	ID                      uuid.UUID
+	AgentActorID            *uuid.UUID
+	Label                   string
+	SecretHash              *string
+	Scopes                  []string
+	RedirectUris            []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	Dynamic                 bool
+	CreatedByActorID        *uuid.UUID
+	CreatedAt               time.Time
 }
 
-// Agent-actor OAuth Client Credentials (migration 0034). Lists deliberately
-// select no secret or token hash; those are needed only by authentication.
+// Agent-actor OAuth 2.1 (migrations 0034 and 0035). Lists deliberately select
+// no secret, authorization code, or token hash; those are needed only by authentication.
 func (q *Queries) InsertOAuthClient(ctx context.Context, arg InsertOAuthClientParams) error {
 	_, err := q.db.Exec(ctx, insertOAuthClient,
 		arg.ID,
@@ -160,31 +320,123 @@ func (q *Queries) InsertOAuthClient(ctx context.Context, arg InsertOAuthClientPa
 		arg.Label,
 		arg.SecretHash,
 		arg.Scopes,
+		arg.RedirectUris,
+		arg.GrantTypes,
+		arg.TokenEndpointAuthMethod,
+		arg.Dynamic,
 		arg.CreatedByActorID,
 		arg.CreatedAt,
 	)
 	return err
 }
 
+const insertOAuthRefreshToken = `-- name: InsertOAuthRefreshToken :exec
+INSERT INTO oauth_refresh_token (
+    id, grant_id, client_id, agent_actor_id, authorized_by_actor_id, token_hash,
+    scopes, resource, created_at, expires_at
+)
+VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7,
+    $8, $9, $10
+)
+`
+
+type InsertOAuthRefreshTokenParams struct {
+	ID                  uuid.UUID
+	GrantID             uuid.UUID
+	ClientID            uuid.UUID
+	AgentActorID        uuid.UUID
+	AuthorizedByActorID *uuid.UUID
+	TokenHash           string
+	Scopes              []string
+	Resource            string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+}
+
+func (q *Queries) InsertOAuthRefreshToken(ctx context.Context, arg InsertOAuthRefreshTokenParams) error {
+	_, err := q.db.Exec(ctx, insertOAuthRefreshToken,
+		arg.ID,
+		arg.GrantID,
+		arg.ClientID,
+		arg.AgentActorID,
+		arg.AuthorizedByActorID,
+		arg.TokenHash,
+		arg.Scopes,
+		arg.Resource,
+		arg.CreatedAt,
+		arg.ExpiresAt,
+	)
+	return err
+}
+
+const listActiveMCPAgentsForOwner = `-- name: ListActiveMCPAgentsForOwner :many
+SELECT a.id, a.display_name,
+       (SELECT count(*) FROM course_member m
+         WHERE m.actor_id = a.id AND m.status = 'active'
+           AND (m.expires_at IS NULL OR m.expires_at > $1)) AS seats
+FROM actor a
+WHERE a.kind = 'agent' AND (a.hosting = 'mcp' OR a.hosting IS NULL)
+  AND a.status = 'active' AND a.owner_actor_id = $2
+ORDER BY a.created_at DESC, a.id
+`
+
+type ListActiveMCPAgentsForOwnerParams struct {
+	Now          *time.Time
+	OwnerActorID *uuid.UUID
+}
+
+type ListActiveMCPAgentsForOwnerRow struct {
+	ID          uuid.UUID
+	DisplayName string
+	Seats       int64
+}
+
+func (q *Queries) ListActiveMCPAgentsForOwner(ctx context.Context, arg ListActiveMCPAgentsForOwnerParams) ([]ListActiveMCPAgentsForOwnerRow, error) {
+	rows, err := q.db.Query(ctx, listActiveMCPAgentsForOwner, arg.Now, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveMCPAgentsForOwnerRow
+	for rows.Next() {
+		var i ListActiveMCPAgentsForOwnerRow
+		if err := rows.Scan(&i.ID, &i.DisplayName, &i.Seats); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOAuthClientsForAgent = `-- name: ListOAuthClientsForAgent :many
-SELECT id, agent_actor_id, label, scopes, created_by_actor_id, created_at, rotated_at, revoked_at
+SELECT id, agent_actor_id, label, scopes, redirect_uris, grant_types, token_endpoint_auth_method, dynamic,
+       created_by_actor_id, created_at, rotated_at, revoked_at
 FROM oauth_client
 WHERE agent_actor_id = $1
 ORDER BY created_at DESC, id
 `
 
 type ListOAuthClientsForAgentRow struct {
-	ID               uuid.UUID
-	AgentActorID     uuid.UUID
-	Label            string
-	Scopes           []string
-	CreatedByActorID *uuid.UUID
-	CreatedAt        time.Time
-	RotatedAt        *time.Time
-	RevokedAt        *time.Time
+	ID                      uuid.UUID
+	AgentActorID            *uuid.UUID
+	Label                   string
+	Scopes                  []string
+	RedirectUris            []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	Dynamic                 bool
+	CreatedByActorID        *uuid.UUID
+	CreatedAt               time.Time
+	RotatedAt               *time.Time
+	RevokedAt               *time.Time
 }
 
-func (q *Queries) ListOAuthClientsForAgent(ctx context.Context, agentActorID uuid.UUID) ([]ListOAuthClientsForAgentRow, error) {
+func (q *Queries) ListOAuthClientsForAgent(ctx context.Context, agentActorID *uuid.UUID) ([]ListOAuthClientsForAgentRow, error) {
 	rows, err := q.db.Query(ctx, listOAuthClientsForAgent, agentActorID)
 	if err != nil {
 		return nil, err
@@ -198,6 +450,10 @@ func (q *Queries) ListOAuthClientsForAgent(ctx context.Context, agentActorID uui
 			&i.AgentActorID,
 			&i.Label,
 			&i.Scopes,
+			&i.RedirectUris,
+			&i.GrantTypes,
+			&i.TokenEndpointAuthMethod,
+			&i.Dynamic,
 			&i.CreatedByActorID,
 			&i.CreatedAt,
 			&i.RotatedAt,
@@ -213,32 +469,171 @@ func (q *Queries) ListOAuthClientsForAgent(ctx context.Context, agentActorID uui
 	return items, nil
 }
 
-const lockOAuthClientForToken = `-- name: LockOAuthClientForToken :one
-SELECT c.id, c.agent_actor_id, c.label, c.secret_hash, c.scopes, c.created_by_actor_id,
-       c.created_at, c.rotated_at, c.revoked_at,
+const listOAuthGrantsForAgent = `-- name: ListOAuthGrantsForAgent :many
+WITH first_rt AS (
+    SELECT DISTINCT ON (t.grant_id)
+           t.grant_id, t.created_at
+    FROM oauth_refresh_token t
+    WHERE t.agent_actor_id = $1
+    ORDER BY t.grant_id, t.created_at ASC, t.id ASC
+),
+latest_rt AS (
+    SELECT DISTINCT ON (t.grant_id)
+           t.grant_id, t.client_id, t.scopes, t.expires_at, t.revoked_at
+    FROM oauth_refresh_token t
+    WHERE t.agent_actor_id = $1
+    ORDER BY t.grant_id, t.created_at DESC, t.id DESC
+)
+SELECT l.grant_id, l.client_id, cl.label AS client_label, cl.dynamic AS client_dynamic,
+       l.scopes, f.created_at, l.expires_at, l.revoked_at, cl.revoked_at AS client_revoked_at
+FROM latest_rt l
+JOIN first_rt f ON f.grant_id = l.grant_id
+JOIN oauth_client cl ON cl.id = l.client_id
+ORDER BY f.created_at DESC, l.grant_id
+`
+
+type ListOAuthGrantsForAgentRow struct {
+	GrantID         uuid.UUID
+	ClientID        uuid.UUID
+	ClientLabel     string
+	ClientDynamic   bool
+	Scopes          []string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+	RevokedAt       *time.Time
+	ClientRevokedAt *time.Time
+}
+
+func (q *Queries) ListOAuthGrantsForAgent(ctx context.Context, agentActorID uuid.UUID) ([]ListOAuthGrantsForAgentRow, error) {
+	rows, err := q.db.Query(ctx, listOAuthGrantsForAgent, agentActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOAuthGrantsForAgentRow
+	for rows.Next() {
+		var i ListOAuthGrantsForAgentRow
+		if err := rows.Scan(
+			&i.GrantID,
+			&i.ClientID,
+			&i.ClientLabel,
+			&i.ClientDynamic,
+			&i.Scopes,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.RevokedAt,
+			&i.ClientRevokedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockOAuthAuthorizationCodeByHash = `-- name: LockOAuthAuthorizationCodeByHash :one
+SELECT code.id, code.client_id, code.agent_actor_id, code.authorized_by_actor_id,
+       code.redirect_uri, code.scopes, code.resource, code.code_challenge, code.code_challenge_method,
+       code.created_at, code.expires_at, code.used_at, code.revoked_at,
+       cl.secret_hash AS client_secret_hash, cl.token_endpoint_auth_method AS client_auth_method,
+       cl.grant_types AS client_grant_types, cl.revoked_at AS client_revoked_at,
        a.kind AS agent_kind, a.status AS agent_status,
        a.owner_actor_id AS agent_owner_actor_id, o.status AS agent_owner_status
+FROM oauth_authorization_code code
+JOIN oauth_client cl ON cl.id = code.client_id
+JOIN actor a ON a.id = code.agent_actor_id
+LEFT JOIN actor o ON o.id = a.owner_actor_id
+WHERE code.code_hash = $1
+FOR UPDATE OF code, cl
+`
+
+type LockOAuthAuthorizationCodeByHashRow struct {
+	ID                  uuid.UUID
+	ClientID            uuid.UUID
+	AgentActorID        uuid.UUID
+	AuthorizedByActorID uuid.UUID
+	RedirectUri         string
+	Scopes              []string
+	Resource            string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+	UsedAt              *time.Time
+	RevokedAt           *time.Time
+	ClientSecretHash    *string
+	ClientAuthMethod    string
+	ClientGrantTypes    []string
+	ClientRevokedAt     *time.Time
+	AgentKind           string
+	AgentStatus         string
+	AgentOwnerActorID   *uuid.UUID
+	AgentOwnerStatus    *string
+}
+
+func (q *Queries) LockOAuthAuthorizationCodeByHash(ctx context.Context, codeHash string) (LockOAuthAuthorizationCodeByHashRow, error) {
+	row := q.db.QueryRow(ctx, lockOAuthAuthorizationCodeByHash, codeHash)
+	var i LockOAuthAuthorizationCodeByHashRow
+	err := row.Scan(
+		&i.ID,
+		&i.ClientID,
+		&i.AgentActorID,
+		&i.AuthorizedByActorID,
+		&i.RedirectUri,
+		&i.Scopes,
+		&i.Resource,
+		&i.CodeChallenge,
+		&i.CodeChallengeMethod,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.UsedAt,
+		&i.RevokedAt,
+		&i.ClientSecretHash,
+		&i.ClientAuthMethod,
+		&i.ClientGrantTypes,
+		&i.ClientRevokedAt,
+		&i.AgentKind,
+		&i.AgentStatus,
+		&i.AgentOwnerActorID,
+		&i.AgentOwnerStatus,
+	)
+	return i, err
+}
+
+const lockOAuthClientForToken = `-- name: LockOAuthClientForToken :one
+SELECT c.id, c.agent_actor_id, c.label, c.secret_hash, c.scopes, c.redirect_uris,
+       c.grant_types, c.token_endpoint_auth_method, c.dynamic, c.created_by_actor_id,
+       c.created_at, c.rotated_at, c.revoked_at,
+       coalesce(a.kind, '')::text AS agent_kind, coalesce(a.status, '')::text AS agent_status,
+       a.owner_actor_id AS agent_owner_actor_id, o.status AS agent_owner_status
 FROM oauth_client c
-JOIN actor a ON a.id = c.agent_actor_id
+LEFT JOIN actor a ON a.id = c.agent_actor_id
 LEFT JOIN actor o ON o.id = a.owner_actor_id
 WHERE c.id = $1
 FOR UPDATE OF c
 `
 
 type LockOAuthClientForTokenRow struct {
-	ID                uuid.UUID
-	AgentActorID      uuid.UUID
-	Label             string
-	SecretHash        string
-	Scopes            []string
-	CreatedByActorID  *uuid.UUID
-	CreatedAt         time.Time
-	RotatedAt         *time.Time
-	RevokedAt         *time.Time
-	AgentKind         string
-	AgentStatus       string
-	AgentOwnerActorID *uuid.UUID
-	AgentOwnerStatus  *string
+	ID                      uuid.UUID
+	AgentActorID            *uuid.UUID
+	Label                   string
+	SecretHash              *string
+	Scopes                  []string
+	RedirectUris            []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	Dynamic                 bool
+	CreatedByActorID        *uuid.UUID
+	CreatedAt               time.Time
+	RotatedAt               *time.Time
+	RevokedAt               *time.Time
+	AgentKind               string
+	AgentStatus             string
+	AgentOwnerActorID       *uuid.UUID
+	AgentOwnerStatus        *string
 }
 
 // Secret verification, token issue, rotation and revocation serialize on the
@@ -253,6 +648,10 @@ func (q *Queries) LockOAuthClientForToken(ctx context.Context, id uuid.UUID) (Lo
 		&i.Label,
 		&i.SecretHash,
 		&i.Scopes,
+		&i.RedirectUris,
+		&i.GrantTypes,
+		&i.TokenEndpointAuthMethod,
+		&i.Dynamic,
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.RotatedAt,
@@ -263,6 +662,116 @@ func (q *Queries) LockOAuthClientForToken(ctx context.Context, id uuid.UUID) (Lo
 		&i.AgentOwnerStatus,
 	)
 	return i, err
+}
+
+const lockOAuthRefreshTokenByHash = `-- name: LockOAuthRefreshTokenByHash :one
+SELECT t.id, t.grant_id, t.client_id, t.agent_actor_id, t.authorized_by_actor_id,
+       t.scopes, t.resource, t.created_at, t.expires_at, t.rotated_at, t.revoked_at,
+       cl.secret_hash AS client_secret_hash, cl.token_endpoint_auth_method AS client_auth_method,
+       cl.grant_types AS client_grant_types, cl.revoked_at AS client_revoked_at,
+       a.kind AS agent_kind, a.status AS agent_status,
+       a.owner_actor_id AS agent_owner_actor_id, o.status AS agent_owner_status
+FROM oauth_refresh_token t
+JOIN oauth_client cl ON cl.id = t.client_id
+JOIN actor a ON a.id = t.agent_actor_id
+LEFT JOIN actor o ON o.id = a.owner_actor_id
+WHERE t.token_hash = $1
+FOR UPDATE OF t, cl
+`
+
+type LockOAuthRefreshTokenByHashRow struct {
+	ID                  uuid.UUID
+	GrantID             uuid.UUID
+	ClientID            uuid.UUID
+	AgentActorID        uuid.UUID
+	AuthorizedByActorID *uuid.UUID
+	Scopes              []string
+	Resource            string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+	RotatedAt           *time.Time
+	RevokedAt           *time.Time
+	ClientSecretHash    *string
+	ClientAuthMethod    string
+	ClientGrantTypes    []string
+	ClientRevokedAt     *time.Time
+	AgentKind           string
+	AgentStatus         string
+	AgentOwnerActorID   *uuid.UUID
+	AgentOwnerStatus    *string
+}
+
+func (q *Queries) LockOAuthRefreshTokenByHash(ctx context.Context, tokenHash string) (LockOAuthRefreshTokenByHashRow, error) {
+	row := q.db.QueryRow(ctx, lockOAuthRefreshTokenByHash, tokenHash)
+	var i LockOAuthRefreshTokenByHashRow
+	err := row.Scan(
+		&i.ID,
+		&i.GrantID,
+		&i.ClientID,
+		&i.AgentActorID,
+		&i.AuthorizedByActorID,
+		&i.Scopes,
+		&i.Resource,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.RotatedAt,
+		&i.RevokedAt,
+		&i.ClientSecretHash,
+		&i.ClientAuthMethod,
+		&i.ClientGrantTypes,
+		&i.ClientRevokedAt,
+		&i.AgentKind,
+		&i.AgentStatus,
+		&i.AgentOwnerActorID,
+		&i.AgentOwnerStatus,
+	)
+	return i, err
+}
+
+const markOAuthAuthorizationCodeUsed = `-- name: MarkOAuthAuthorizationCodeUsed :exec
+UPDATE oauth_authorization_code SET used_at = $1
+WHERE id = $2
+`
+
+type MarkOAuthAuthorizationCodeUsedParams struct {
+	UsedAt *time.Time
+	ID     uuid.UUID
+}
+
+func (q *Queries) MarkOAuthAuthorizationCodeUsed(ctx context.Context, arg MarkOAuthAuthorizationCodeUsedParams) error {
+	_, err := q.db.Exec(ctx, markOAuthAuthorizationCodeUsed, arg.UsedAt, arg.ID)
+	return err
+}
+
+const markOAuthRefreshTokenRotated = `-- name: MarkOAuthRefreshTokenRotated :exec
+UPDATE oauth_refresh_token SET rotated_at = $1
+WHERE id = $2
+`
+
+type MarkOAuthRefreshTokenRotatedParams struct {
+	RotatedAt *time.Time
+	ID        uuid.UUID
+}
+
+func (q *Queries) MarkOAuthRefreshTokenRotated(ctx context.Context, arg MarkOAuthRefreshTokenRotatedParams) error {
+	_, err := q.db.Exec(ctx, markOAuthRefreshTokenRotated, arg.RotatedAt, arg.ID)
+	return err
+}
+
+const revokeOAuthAccessTokenByHash = `-- name: RevokeOAuthAccessTokenByHash :exec
+UPDATE oauth_access_token SET revoked_at = $1
+WHERE token_hash = $2 AND client_id = $3 AND revoked_at IS NULL
+`
+
+type RevokeOAuthAccessTokenByHashParams struct {
+	RevokedAt *time.Time
+	TokenHash string
+	ClientID  uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthAccessTokenByHash(ctx context.Context, arg RevokeOAuthAccessTokenByHashParams) error {
+	_, err := q.db.Exec(ctx, revokeOAuthAccessTokenByHash, arg.RevokedAt, arg.TokenHash, arg.ClientID)
+	return err
 }
 
 const revokeOAuthAccessTokensForClient = `-- name: RevokeOAuthAccessTokensForClient :exec
@@ -280,6 +789,21 @@ func (q *Queries) RevokeOAuthAccessTokensForClient(ctx context.Context, arg Revo
 	return err
 }
 
+const revokeOAuthAuthorizationCodesForClient = `-- name: RevokeOAuthAuthorizationCodesForClient :exec
+UPDATE oauth_authorization_code SET revoked_at = $1
+WHERE client_id = $2 AND revoked_at IS NULL AND used_at IS NULL
+`
+
+type RevokeOAuthAuthorizationCodesForClientParams struct {
+	RevokedAt *time.Time
+	ClientID  uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthAuthorizationCodesForClient(ctx context.Context, arg RevokeOAuthAuthorizationCodesForClientParams) error {
+	_, err := q.db.Exec(ctx, revokeOAuthAuthorizationCodesForClient, arg.RevokedAt, arg.ClientID)
+	return err
+}
+
 const revokeOAuthClient = `-- name: RevokeOAuthClient :execrows
 UPDATE oauth_client SET revoked_at = $1
 WHERE id = $2 AND agent_actor_id = $3 AND revoked_at IS NULL
@@ -288,7 +812,7 @@ WHERE id = $2 AND agent_actor_id = $3 AND revoked_at IS NULL
 type RevokeOAuthClientParams struct {
 	RevokedAt    *time.Time
 	ID           uuid.UUID
-	AgentActorID uuid.UUID
+	AgentActorID *uuid.UUID
 }
 
 func (q *Queries) RevokeOAuthClient(ctx context.Context, arg RevokeOAuthClientParams) (int64, error) {
@@ -299,16 +823,100 @@ func (q *Queries) RevokeOAuthClient(ctx context.Context, arg RevokeOAuthClientPa
 	return result.RowsAffected(), nil
 }
 
+const revokeOAuthGrantAccessTokens = `-- name: RevokeOAuthGrantAccessTokens :exec
+UPDATE oauth_access_token SET revoked_at = $1
+WHERE grant_id = $2 AND revoked_at IS NULL
+`
+
+type RevokeOAuthGrantAccessTokensParams struct {
+	RevokedAt *time.Time
+	GrantID   *uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthGrantAccessTokens(ctx context.Context, arg RevokeOAuthGrantAccessTokensParams) error {
+	_, err := q.db.Exec(ctx, revokeOAuthGrantAccessTokens, arg.RevokedAt, arg.GrantID)
+	return err
+}
+
+const revokeOAuthGrantAccessTokensForAgent = `-- name: RevokeOAuthGrantAccessTokensForAgent :execrows
+UPDATE oauth_access_token SET revoked_at = $1
+WHERE grant_id = $2 AND agent_actor_id = $3 AND revoked_at IS NULL
+`
+
+type RevokeOAuthGrantAccessTokensForAgentParams struct {
+	RevokedAt    *time.Time
+	GrantID      *uuid.UUID
+	AgentActorID uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthGrantAccessTokensForAgent(ctx context.Context, arg RevokeOAuthGrantAccessTokensForAgentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeOAuthGrantAccessTokensForAgent, arg.RevokedAt, arg.GrantID, arg.AgentActorID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeOAuthGrantRefreshTokens = `-- name: RevokeOAuthGrantRefreshTokens :exec
+UPDATE oauth_refresh_token SET revoked_at = $1
+WHERE grant_id = $2 AND revoked_at IS NULL
+`
+
+type RevokeOAuthGrantRefreshTokensParams struct {
+	RevokedAt *time.Time
+	GrantID   uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthGrantRefreshTokens(ctx context.Context, arg RevokeOAuthGrantRefreshTokensParams) error {
+	_, err := q.db.Exec(ctx, revokeOAuthGrantRefreshTokens, arg.RevokedAt, arg.GrantID)
+	return err
+}
+
+const revokeOAuthGrantRefreshTokensForAgent = `-- name: RevokeOAuthGrantRefreshTokensForAgent :execrows
+UPDATE oauth_refresh_token SET revoked_at = $1
+WHERE grant_id = $2 AND agent_actor_id = $3 AND revoked_at IS NULL
+`
+
+type RevokeOAuthGrantRefreshTokensForAgentParams struct {
+	RevokedAt    *time.Time
+	GrantID      uuid.UUID
+	AgentActorID uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthGrantRefreshTokensForAgent(ctx context.Context, arg RevokeOAuthGrantRefreshTokensForAgentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeOAuthGrantRefreshTokensForAgent, arg.RevokedAt, arg.GrantID, arg.AgentActorID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeOAuthRefreshTokensForClient = `-- name: RevokeOAuthRefreshTokensForClient :exec
+UPDATE oauth_refresh_token SET revoked_at = $1
+WHERE client_id = $2 AND revoked_at IS NULL
+`
+
+type RevokeOAuthRefreshTokensForClientParams struct {
+	RevokedAt *time.Time
+	ClientID  uuid.UUID
+}
+
+func (q *Queries) RevokeOAuthRefreshTokensForClient(ctx context.Context, arg RevokeOAuthRefreshTokensForClientParams) error {
+	_, err := q.db.Exec(ctx, revokeOAuthRefreshTokensForClient, arg.RevokedAt, arg.ClientID)
+	return err
+}
+
 const rotateOAuthClientSecret = `-- name: RotateOAuthClientSecret :execrows
 UPDATE oauth_client SET secret_hash = $1, rotated_at = $2
-WHERE id = $3 AND agent_actor_id = $4 AND revoked_at IS NULL
+WHERE id = $3 AND agent_actor_id = $4
+  AND revoked_at IS NULL AND token_endpoint_auth_method <> 'none'
 `
 
 type RotateOAuthClientSecretParams struct {
-	SecretHash   string
+	SecretHash   *string
 	RotatedAt    *time.Time
 	ID           uuid.UUID
-	AgentActorID uuid.UUID
+	AgentActorID *uuid.UUID
 }
 
 func (q *Queries) RotateOAuthClientSecret(ctx context.Context, arg RotateOAuthClientSecretParams) (int64, error) {
