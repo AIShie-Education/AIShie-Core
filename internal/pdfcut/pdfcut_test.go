@@ -144,3 +144,12 @@ func TestInspectErrors(t *testing.T) {
 		t.Fatalf("encrypted PDF err = %v, want ErrEncrypted", err)
 	}
 }
+
+func TestRC4CryptVector(t *testing.T) {
+	// RFC 6229 Appendix A.1 test vector (40-bit key, initial keystream).
+	got := rc4Crypt([]byte{0x01, 0x02, 0x03, 0x04, 0x05}, make([]byte, 8))
+	want := []byte{0xb2, 0x39, 0x63, 0x05, 0xf0, 0x3d, 0xc0, 0x27}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("rc4Crypt = %x, want %x", got, want)
+	}
+}

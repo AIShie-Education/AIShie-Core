@@ -1,6 +1,7 @@
 package pdfcut
 
 import (
+	"math"
 	"strconv"
 )
 
@@ -165,11 +166,17 @@ func number(word []byte) (token, bool) {
 	s := string(word[i:])
 	if !dot {
 		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil || n > 1<<53 {
+		if err != nil {
 			return token{kind: tkReal, f: 0}, true
 		}
 		if neg {
 			n = -n
+		}
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			if n >= -1<<53 && n <= 1<<53 {
+				return token{kind: tkReal, f: float64(n)}, true
+			}
+			return token{kind: tkReal, f: 0}, true
 		}
 		return token{kind: tkInt, i: int(n), f: float64(n)}, true
 	}
@@ -402,7 +409,7 @@ func asInt(v any) (int, bool) {
 	case int:
 		return x, true
 	case float64:
-		if x >= -1<<53 && x <= 1<<53 {
+		if x >= math.MinInt32 && x <= math.MaxInt32 {
 			return int(x), true
 		}
 	}

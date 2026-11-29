@@ -5,7 +5,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5" //nolint:gosec // ISO 32000 PDF standard encryption requires MD5
-	"crypto/rc4" //nolint:gosec // ISO 32000 PDF standard encryption requires RC4
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
@@ -187,12 +186,26 @@ func xorKey(key []byte, b byte) []byte {
 }
 
 func rc4Crypt(key, data []byte) []byte {
-	c, err := rc4.NewCipher(key) //nolint:gosec // ISO 32000 PDF decryption uses RC4 for V1/V2/V4
-	if err != nil {
+	if len(key) < 1 || len(key) > 256 {
 		return nil
 	}
+	var s [256]byte
+	for i := range s {
+		s[i] = byte(i)
+	}
+	var j byte
+	for i := range s {
+		j += s[i] + key[i%len(key)]
+		s[i], s[j] = s[j], s[i]
+	}
 	out := make([]byte, len(data))
-	c.XORKeyStream(out, data)
+	var i, k byte
+	for idx, b := range data {
+		i++
+		k += s[i]
+		s[i], s[k] = s[k], s[i]
+		out[idx] = b ^ s[s[i]+s[k]]
+	}
 	return out
 }
 
