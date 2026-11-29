@@ -150,6 +150,16 @@ type Config struct {
 	// for an assertion for one of them at POST /v1/auth/assertion. Empty
 	// means no assertion is made.
 	RuntimeAudiences []string
+	// RuntimeURL is the base HTTP(S) URL Core calls when invoking runtime
+	// service APIs (such as built-in PDF transcription). Empty defaults to
+	// the first RUNTIME_AUDIENCES entry when configured.
+	RuntimeURL string
+	// Transcribe runs Core's built-in document transcription worker unless
+	// TRANSCRIBE=false.
+	Transcribe bool
+	// TranscribeAllowPrivateEndpoints allows custom base_url endpoints on
+	// loopback/private addresses for development or internal gateways.
+	TranscribeAllowPrivateEndpoints bool
 	// AssertionKey is the Ed25519 seed assertions are signed with
 	// (ASSERTION_KEY, 32 bytes in base64). Empty means a key derived from
 	// SigningKey, which then must be set if RuntimeAudiences is.
@@ -231,6 +241,7 @@ func FromEnv() (Config, error) {
 	c.ProposalTTL = 14 * 24 * time.Hour
 	c.SessionTTL = 12 * time.Hour
 	c.Jobs, c.JobsInterval = true, time.Minute
+	c.Transcribe = true
 	for key, dst := range map[string]*time.Duration{
 		"SHUTDOWN_GRACE": &c.ShutdownGrace, "PROPOSAL_TTL": &c.ProposalTTL, "SESSION_TTL": &c.SessionTTL,
 		"JOBS_INTERVAL": &c.JobsInterval,
@@ -319,8 +330,13 @@ func FromEnv() (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("BLOB_STORE: %q is not fs, s3 or none", c.BlobStore)
 	}
-	for key, dst := range map[string]*bool{"INSECURE_COOKIES": &c.InsecureCookies, "JOBS": &c.Jobs,
-		"SSO_ALLOW_PRIVATE_ISSUERS": &c.SSOAllowPrivateIssuers} {
+	for key, dst := range map[string]*bool{
+		"INSECURE_COOKIES":                   &c.InsecureCookies,
+		"JOBS":                               &c.Jobs,
+		"SSO_ALLOW_PRIVATE_ISSUERS":          &c.SSOAllowPrivateIssuers,
+		"TRANSCRIBE":                         &c.Transcribe,
+		"TRANSCRIBE_ALLOW_PRIVATE_ENDPOINTS": &c.TranscribeAllowPrivateEndpoints,
+	} {
 		if v := os.Getenv(key); v != "" {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
@@ -375,6 +391,18 @@ func FromEnv() (Config, error) {
 	}
 	if err := c.readAssertions(); err != nil {
 		return Config{}, err
+	}
+	c.RuntimeURL = strings.TrimRight(strings.TrimSpace(os.Getenv("RUNTIME_URL")), "/")
+	if c.RuntimeURL == "" && len(c.RuntimeAudiences) > 0 {
+		c.RuntimeURL = strings.TrimRight(c.RuntimeAudiences[0], "/")
+	}
+	if c.RuntimeURL != "" {
+		if err := checkAudience(c.RuntimeURL); err != nil {
+			return Config{}, fmt.Errorf("RUNTIME_URL: %q %w", c.RuntimeURL, err)
+		}
+		if c.AssertionKey == nil && c.SigningKey == "" {
+			return Config{}, errors.New("RUNTIME_URL needs ASSERTION_KEY or SIGNING_KEY: service assertions must verify on the runtime")
+		}
 	}
 	if err := c.readSecrets(); err != nil {
 		return Config{}, err

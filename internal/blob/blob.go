@@ -60,6 +60,8 @@ type Store interface {
 	// server has checked is what it says, a rendition's PDF, and never for
 	// what an uploader declared, which is served as a download.
 	PresignView(ctx context.Context, key, filename, contentType string, ttl time.Duration) (string, error)
+	// Open streams the object and its metadata, or returns ErrNotFound.
+	Open(ctx context.Context, key string) (io.ReadCloser, Info, error)
 	// Head returns the first n bytes of the object, fewer when it is shorter,
 	// or ErrNotFound: enough to tell what it is, without reading it whole.
 	Head(ctx context.Context, key string, n int) ([]byte, error)

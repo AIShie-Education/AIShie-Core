@@ -10,11 +10,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/AIShie-Education/AIShie-Core/internal/apperr"
+	"github.com/AIShie-Education/AIShie-Core/internal/db"
 	"github.com/AIShie-Education/AIShie-Core/internal/db/dbq"
 	"github.com/AIShie-Education/AIShie-Core/internal/domain"
+	"github.com/AIShie-Education/AIShie-Core/internal/events"
 	"github.com/AIShie-Education/AIShie-Core/internal/tool"
+	"github.com/AIShie-Education/AIShie-Core/internal/transcribe"
 	"github.com/AIShie-Education/AIShie-Core/internal/wake"
 )
 
@@ -374,49 +378,84 @@ func textComplete() tool.Tool {
 		Resolve: func(ctx context.Context, q dbq.Querier, in TextCompleteIn) (tool.Target, error) {
 			return serviceText(ctx, q, in.VersionID)
 		},
-		Check: checkCompletion,
-		Execute: func(ctx context.Context, ec *tool.ExecCtx, in TextCompleteIn) (TextCompleteOut, error) {
-			r, err := ec.Q.GetTextForService(ctx, in.VersionID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return TextCompleteOut{}, apperr.Missing("no such text version") // purged meanwhile
-			}
-			if err != nil {
-				return TextCompleteOut{}, err
-			}
-			// The document first, as every writer of its versions holds it:
-			// archiving it waits for this, or this sees it.
-			status, err := ec.Q.ShareDocument(ctx, r.DocumentID)
-			if err != nil {
-				return TextCompleteOut{}, err
-			}
-			if status != "active" {
-				return TextCompleteOut{}, apperr.Conflicts("the document is archived").With("reason", "document_archived")
-			}
-			t, err := lockClaimed(ctx, ec.Q, in.VersionID, in.FileID)
-			if err != nil {
-				return TextCompleteOut{}, err
-			}
-			if err := leaseHeld(t, in.LeaseID); err != nil {
-				return TextCompleteOut{}, err
-			}
-			out := TextCompleteOut{VersionID: t.VersionID, FileID: t.FileID, Status: in.Status, Revision: t.Revision}
-			if in.Status != textDone {
-				return out, ec.Q.FinishTextUndone(ctx, dbq.FinishTextUndoneParams{VersionID: t.VersionID, FileID: t.FileID,
-					Status: in.Status, Reason: in.Reason, Now: ec.Now})
-			}
-			if out.Revision, err = ec.Q.FinishTextDone(ctx, dbq.FinishTextDoneParams{VersionID: t.VersionID, FileID: t.FileID,
-				Body: in.Body, Pages: in.Pages, Model: in.Model, Now: &ec.Now}); err != nil {
-				return TextCompleteOut{}, err
-			}
-			doc, err := loadDocument(ctx, ec.Q, t.CourseID, t.DocumentID)
-			if err != nil {
-				return TextCompleteOut{}, err
-			}
-			if _, err := rebuildMaterialFile(ctx, ec.Q, materialDoc(doc), t.VersionID, t.FileID, ec.Now); err != nil {
-				return TextCompleteOut{}, err
-			}
-			source := textByAI
-			return out, emitTextEvent(ctx, ec, doc, t.VersionID, t.FileID, textDone, &source, out.Revision)
-		},
+		Check:   checkCompletion,
+		Execute: completeText,
 	})
+}
+
+func completeText(ctx context.Context, ec *tool.ExecCtx, in TextCompleteIn) (TextCompleteOut, error) {
+	r, err := ec.Q.GetTextForService(ctx, in.VersionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TextCompleteOut{}, apperr.Missing("no such text version") // purged meanwhile
+	}
+	if err != nil {
+		return TextCompleteOut{}, err
+	}
+	// The document first, as every writer of its versions holds it:
+	// archiving it waits for this, or this sees it.
+	status, err := ec.Q.ShareDocument(ctx, r.DocumentID)
+	if err != nil {
+		return TextCompleteOut{}, err
+	}
+	if status != "active" {
+		return TextCompleteOut{}, apperr.Conflicts("the document is archived").With("reason", "document_archived")
+	}
+	t, err := lockClaimed(ctx, ec.Q, in.VersionID, in.FileID)
+	if err != nil {
+		return TextCompleteOut{}, err
+	}
+	if err := leaseHeld(t, in.LeaseID); err != nil {
+		return TextCompleteOut{}, err
+	}
+	out := TextCompleteOut{VersionID: t.VersionID, FileID: t.FileID, Status: in.Status, Revision: t.Revision}
+	if in.Status != textDone {
+		return out, ec.Q.FinishTextUndone(ctx, dbq.FinishTextUndoneParams{VersionID: t.VersionID, FileID: t.FileID,
+			Status: in.Status, Reason: in.Reason, Now: ec.Now})
+	}
+	if out.Revision, err = ec.Q.FinishTextDone(ctx, dbq.FinishTextDoneParams{VersionID: t.VersionID, FileID: t.FileID,
+		Body: in.Body, Pages: in.Pages, Model: in.Model, Now: &ec.Now}); err != nil {
+		return TextCompleteOut{}, err
+	}
+	doc, err := loadDocument(ctx, ec.Q, t.CourseID, t.DocumentID)
+	if err != nil {
+		return TextCompleteOut{}, err
+	}
+	if _, err := rebuildMaterialFile(ctx, ec.Q, materialDoc(doc), t.VersionID, t.FileID, ec.Now); err != nil {
+		return TextCompleteOut{}, err
+	}
+	source := textByAI
+	return out, emitTextEvent(ctx, ec, doc, t.VersionID, t.FileID, textDone, &source, out.Revision)
+}
+
+// CompleteTranscribedFile commits a completed, failed, or skipped text version
+// produced by Core's built-in transcription worker through the same shared-lock,
+// search-index rebuild, and event/wake flush path as document_text.complete.
+func CompleteTranscribedFile(pool *pgxpool.Pool, nowFn func() time.Time) func(context.Context, transcribe.Completion) error {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return func(ctx context.Context, c transcribe.Completion) error {
+		in := TextCompleteIn{
+			VersionID: c.VersionID,
+			LeaseID:   c.LeaseID,
+			FileID:    c.FileID,
+			Status:    c.Status,
+			Body:      c.Body,
+			Pages:     c.Pages,
+			Model:     c.Model,
+			Reason:    c.Reason,
+		}
+		if err := checkCompletion(in); err != nil {
+			return err
+		}
+		return db.InTx(ctx, pool, func(tx pgx.Tx) error {
+			q := dbq.New(tx)
+			var buf events.Buffer
+			ec := &tool.ExecCtx{Tx: tx, Q: q, Emit: buf.Emit, Now: nowFn().UTC()}
+			if _, err := completeText(ctx, ec, in); err != nil {
+				return err
+			}
+			return events.Flush(ctx, q, &buf)
+		})
+	}
 }

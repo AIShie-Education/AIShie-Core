@@ -167,6 +167,10 @@ type Assertion struct {
 	ExpiresAt time.Time
 }
 
+// ServiceCoreSubject is the subject claim used in service-to-service assertions
+// signed by Core itself (such as calls to the agent runtime).
+const ServiceCoreSubject = "service:core"
+
 // assertionClaims are what an assertion says. Times are whole seconds since
 // the epoch, as a JWT's are.
 type assertionClaims struct {
@@ -178,13 +182,13 @@ type assertionClaims struct {
 	Expires      int64   `json:"exp"`
 	ID           string  `json:"jti"`
 	Kind         string  `json:"kind"`
-	Name         string  `json:"name"`
+	Name         string  `json:"name,omitempty"`
 	Email        *string `json:"email,omitempty"`
 	LoginID      *string `json:"login_id,omitempty"`
 	PlatformRole *string `json:"platform_role,omitempty"`
 	// SessionID is the credential the person asked with, so that what the
 	// runtime records can be traced back to a sign-in.
-	SessionID string `json:"sid"`
+	SessionID string `json:"sid,omitempty"`
 }
 
 // jwsHeader is the protected header of every assertion.
@@ -258,6 +262,35 @@ func (a *Asserter) Assert(ctx context.Context, p Principal, audience string) (As
 		IssuedAt: iat, NotBefore: iat, Expires: expires, ID: b64(jti),
 		Kind: actor.Kind, Name: actor.DisplayName, Email: actor.Email, LoginID: actor.LoginID, PlatformRole: actor.PlatformRole,
 		SessionID: p.CredentialID.String(),
+	})
+	if err != nil {
+		return Assertion{}, err
+	}
+	return Assertion{Token: token, ExpiresAt: time.Unix(expires, 0).UTC()}, nil
+}
+
+// AssertService signs a short-lived service-to-service Ed25519 assertion for
+// audience with subject ServiceCoreSubject and kind "service".
+func (a *Asserter) AssertService(audience string) (Assertion, error) {
+	if !slices.Contains(a.audiences, audience) {
+		return Assertion{}, errNotAnAudience
+	}
+	now := a.now()
+	iat := now.Unix()
+	expires := iat + 120
+	jti := make([]byte, 16)
+	if _, err := rand.Read(jti); err != nil {
+		return Assertion{}, fmt.Errorf("assertion: jti: %w", err)
+	}
+	token, err := a.sign(assertionClaims{
+		Issuer:    a.issuer,
+		Audience:  audience,
+		Subject:   ServiceCoreSubject,
+		IssuedAt:  iat,
+		NotBefore: iat - 30,
+		Expires:   expires,
+		ID:        b64(jti),
+		Kind:      "service",
 	})
 	if err != nil {
 		return Assertion{}, err

@@ -120,7 +120,8 @@ func (r *Runner) Run(ctx context.Context) {
 				"assignments_closed", rep.AssignmentsClosed, "submissions_missing", rep.SubmissionsMissing, "sessions_deleted", rep.SessionsDeleted,
 				"drafts_deleted", rep.DraftsDeleted, "material_passages_backfilled", rep.MaterialPassagesBackfilled,
 				"queued_files_deleted", rep.QueuedFilesDeleted, "orphan_files_removed", rep.OrphanFilesRemoved,
-				"export_files_removed", rep.ExportFilesRemoved)
+				"export_files_removed", rep.ExportFilesRemoved,
+				"transcriptions_dropped", rep.TranscriptionsDropped, "transcriptions_deleted", rep.TranscriptionsDeleted)
 		}
 		select {
 		case <-ctx.Done():
@@ -152,12 +153,15 @@ type Report struct {
 	OrphanFilesRemoved int
 	// ExportFilesRemoved counts the files of exports of conversations kept
 	// as long as they are kept.
-	ExportFilesRemoved int
+	ExportFilesRemoved    int
+	TranscriptionsDropped int64
+	TranscriptionsDeleted int64
 }
 
 func (r Report) total() int64 {
 	return int64(r.ProposalsExpired+r.MembersExpired+r.OrphansRemoved+r.AssignmentsClosed+r.SubmissionsMissing+r.QueuedFilesDeleted+
-		r.MaterialPassagesBackfilled+r.OrphanFilesRemoved+r.ExportFilesRemoved) + r.SessionsDeleted + r.DraftsDeleted
+		r.MaterialPassagesBackfilled+r.OrphanFilesRemoved+r.ExportFilesRemoved) + r.SessionsDeleted + r.DraftsDeleted +
+		r.TranscriptionsDropped + r.TranscriptionsDeleted
 }
 
 // Sweep does one round of everything, if no other instance is doing so.
@@ -277,6 +281,16 @@ func (r *Runner) Sweep(ctx context.Context) (Report, error) {
 	}
 	if rep.ExportFilesRemoved, err = r.sweepExports(ctx, now); err != nil {
 		return rep, fmt.Errorf("export files: %w", err)
+	}
+	if rep.TranscriptionsDropped, err = q.DropStaleDocumentTranscriptionJobs(ctx, dbq.DropStaleDocumentTranscriptionJobsParams{
+		Now:         &now,
+		StaleBefore: now.Add(-10 * time.Minute),
+	}); err != nil {
+		return rep, fmt.Errorf("stale transcription jobs: %w", err)
+	}
+	oldJobs := now.Add(-30 * 24 * time.Hour)
+	if rep.TranscriptionsDeleted, err = q.DeleteOldDocumentTranscriptionJobs(ctx, &oldJobs); err != nil {
+		return rep, fmt.Errorf("old transcription jobs: %w", err)
 	}
 	return rep, nil
 }

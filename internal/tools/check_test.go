@@ -453,6 +453,9 @@ func TestArgumentsAreCheckedBeforeAnythingIsProposed(t *testing.T) {
 		{tool: "document_text.complete",
 			invalid: m{"version_id": uuid.New(), "file_id": uuid.New(), "lease_id": uuid.New(), "status": "failed"},
 			message: "reason is 1 to 500 characters"},
+		{tool: "document_text.admin_update",
+			invalid: m{"expected_version": 0, "enabled": false},
+			message: "expected_version must be at least 1"},
 	}
 
 	// Every tool with a Check is here, so that one added later is too.

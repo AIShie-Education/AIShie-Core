@@ -210,6 +210,25 @@ func (s *S3Store) Head(ctx context.Context, key string, n int) ([]byte, error) {
 	return nil, err
 }
 
+func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, Info, error) {
+	o, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
+			return nil, Info{}, ErrNotFound
+		}
+		return nil, Info{}, err
+	}
+	st, err := o.Stat()
+	if err != nil {
+		_ = o.Close()
+		if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
+			return nil, Info{}, ErrNotFound
+		}
+		return nil, Info{}, err
+	}
+	return o, Info{Size: st.Size, ContentType: st.ContentType, Checksum: "etag:" + st.ETag, Modified: st.LastModified}, nil
+}
+
 func (s *S3Store) Stat(ctx context.Context, key string) (Info, error) {
 	o, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
