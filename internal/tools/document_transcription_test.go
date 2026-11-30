@@ -308,7 +308,7 @@ func TestDocumentTranscriptionWorkerEndToEnd(t *testing.T) {
 			Text:         "## 第 1 頁\n\nCS101 Lecture Notes",
 			FinishReason: "stop",
 			Usage:        transcribe.Usage{Input: 120, Output: 45},
-			CostPUSD:     12_500_000,
+			CostPUSD:     12_500_000_000,
 			Priced:       true,
 		})
 	}))
