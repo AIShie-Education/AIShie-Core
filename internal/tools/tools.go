@@ -117,7 +117,7 @@ func RegisterAll(reg *tool.Registry, d Deps) {
 	reg.Register(courseMaterialsSearch())
 	reg.Register(textTools(d)...)
 	reg.Register(documentTranscriptionAdminTools(d)...)
-	reg.Register(serviceTools()...)
+	reg.Register(serviceTools(d)...)
 	reg.Register(agentRuntimeTools()...)
 	reg.Register(renditionTools(d)...)
 	reg.Register(gradeTools(d)...)

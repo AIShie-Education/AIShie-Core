@@ -397,6 +397,8 @@ type DocumentTranscriptionJob struct {
 	StartedAt       time.Time
 	HeartbeatAt     time.Time
 	FinishedAt      *time.Time
+	CostPusd        int64
+	UnpricedChunks  int32
 }
 
 type DocumentTranscriptionSetting struct {

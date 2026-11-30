@@ -259,6 +259,8 @@ func TestJobPlainTextPDFHalvingAndSkipped(t *testing.T) {
 				Text:         "partial output truncated",
 				FinishReason: "length",
 				Usage:        Usage{Input: 100, Output: 50},
+				CostPUSD:     1_500_000,
+				Priced:       true,
 			})
 			return
 		}
@@ -266,6 +268,8 @@ func TestJobPlainTextPDFHalvingAndSkipped(t *testing.T) {
 			Text:         fmt.Sprintf("## 第 1 頁\n\n%s", req.Filename),
 			FinishReason: "stop",
 			Usage:        Usage{Input: 40, Output: 20},
+			CostPUSD:     1_500_000,
+			Priced:       true,
 		})
 	}))
 	defer srv.Close()
@@ -359,12 +363,71 @@ func TestJobPlainTextPDFHalvingAndSkipped(t *testing.T) {
 		t.Fatalf("expected unsupported skip, got %+v", xc)
 	}
 
-	// Verify 3 finished job records were captured, including tokens on the PDF run.
+	// Verify 3 finished job records were captured, including tokens and costs.
 	if len(store.finished) != 3 {
 		t.Fatalf("expected 3 job records, got %d", len(store.finished))
 	}
+	txtJob := store.finished[0]
+	if txtJob.CostPusd != 0 || txtJob.UnpricedChunks != 0 {
+		t.Fatalf("unexpected plain-text job cost accounting: %+v", txtJob)
+	}
 	pdfJob := store.finished[1]
-	if pdfJob.State != JobSucceeded || *pdfJob.Chunks != 4 || pdfJob.InputTokens != 220 || pdfJob.OutputTokens != 110 {
+	if pdfJob.State != JobSucceeded || *pdfJob.Chunks != 4 || pdfJob.InputTokens != 220 || pdfJob.OutputTokens != 110 ||
+		pdfJob.CostPusd != 6_000_000 || pdfJob.UnpricedChunks != 0 {
 		t.Fatalf("unexpected PDF job accounting: %+v", pdfJob)
+	}
+}
+
+func TestJobUnpricedChunkTracking(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asserter, err := auth.NewAsserter(nil, auth.AssertionConfig{
+		Issuer:    "https://core.example",
+		Audiences: []string{"https://runtime.example/runtime"},
+		TTL:       time.Minute,
+		Key:       priv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(TranscribeResult{
+			Text:         "## 第 1 頁\n\nUnpriced page",
+			FinishReason: "stop",
+			Usage:        Usage{Input: 50, Output: 10},
+			CostPUSD:     0,
+			Priced:       false,
+		})
+	}))
+	defer srv.Close()
+
+	rt, err := NewRuntimeClient(srv.URL+"/runtime", "https://runtime.example/runtime", asserter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfBytes := testPDF(t, []string{"Page 1"})
+	store := &fakeJobStore{blobs: map[string][]byte{"unpriced.pdf": pdfBytes}}
+	fid := uuid.New()
+	j := &job{
+		item: jobItem{
+			VersionID: uuid.New(), FileID: fid, DocumentID: uuid.New(), CourseID: uuid.New(), LeaseID: uuid.New(),
+			Attempts: 1, Filename: "unpriced.pdf", StorageKey: "unpriced.pdf", ContentType: "application/pdf", ByteSize: int64(len(pdfBytes)),
+		},
+		cfg: activeRuntimeConfig{
+			provider: "openai", adapter: "openai_responses", modelID: "custom-model",
+			model: RunnerModel{Adapter: "openai_responses", Provider: "openai", ModelID: "custom-model", APIKey: "sk-k", Headers: map[string]string{}, MaxOutputTokens: 8192},
+			conc:  1,
+		},
+		store:    store,
+		runner:   rt,
+		complete: func(context.Context, Completion) error { return nil },
+		now:      time.Now,
+	}
+	j.run(context.Background())
+
+	if len(store.finished) != 1 || store.finished[0].CostPusd != 0 || store.finished[0].UnpricedChunks != 1 {
+		t.Fatalf("unexpected unpriced job record: %+v", store.finished)
 	}
 }

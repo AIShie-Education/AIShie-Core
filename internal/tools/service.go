@@ -29,8 +29,8 @@ import (
 // the operator issues one on the command line, at setup
 // (IssueServiceCredential); the tools that manage actors do not reach it.
 
-func serviceTools() []tool.Tool {
-	return []tool.Tool{serviceIssueCredential(), serviceListCredentials(), serviceRevokeCredential()}
+func serviceTools(d Deps) []tool.Tool {
+	return []tool.Tool{serviceIssueCredential(), serviceListCredentials(), serviceRevokeCredential(d)}
 }
 
 const (
@@ -286,7 +286,7 @@ type ServiceRevokeCredentialOut struct {
 	ClaimsReleased int  `json:"claims_released" jsonschema:"how many it had claimed, text versions or renditions, now back in the queue"`
 }
 
-func serviceRevokeCredential() tool.Tool {
+func serviceRevokeCredential(d Deps) tool.Tool {
 	return tool.Define(tool.Spec[ServiceRevokeCredentialIn, ServiceRevokeCredentialOut]{
 		Name: "service.revoke_credential",
 		Description: "Revoke a site service's credential: it stops working at once, a call of the service's waiting on it " +
@@ -313,6 +313,12 @@ func serviceRevokeCredential() tool.Tool {
 			n, err := revokeServiceCredential(ctx, ec.Q, ec.Emit, ec.Now, svc.ID, in.Scope, in.CredentialID)
 			if err != nil {
 				return ServiceRevokeCredentialOut{}, err
+			}
+			if in.Scope == domain.ServiceDocumentText && d.Transcriber != nil {
+				go func() {
+					time.Sleep(75 * time.Millisecond)
+					d.Transcriber.Poke()
+				}()
 			}
 			return ServiceRevokeCredentialOut{OK: true, ClaimsReleased: n}, nil
 		},

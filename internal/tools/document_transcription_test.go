@@ -227,7 +227,7 @@ func TestDocumentTranscriptionAdminLifecycleAndMe(t *testing.T) {
 	}
 
 	// Active external document_text service credential turns me.document_transcription on
-	// and surfaces external_service mode until revoked.
+	// and surfaces external_service mode when built-in is disabled.
 	issued := testkit.Result[tools.ServiceIssueCredentialOut](t, p.MustCall(admin, "service.issue_credential", m{
 		"scope": "document_text",
 		"label": "ext-worker",
@@ -239,6 +239,46 @@ func TestDocumentTranscriptionAdminLifecycleAndMe(t *testing.T) {
 	extSet := testkit.Result[tools.AdminTranscriptionSettingsOut](t, p.MustCall(admin, "document_text.admin_settings", m{}, ""))
 	if !extSet.Status.ExternalServiceActive || extSet.Status.EffectiveMode != transcribe.ModeExternalService {
 		t.Fatalf("expected external_service status, got %+v", extSet.Status)
+	}
+
+	// Enabling built-in transcription overrides a lingering external credential.
+	reEnableOut := p.MustCall(admin, "document_text.admin_update", m{
+		"expected_version": 3,
+		"enabled":          true,
+		"provider":         "gemini",
+		"adapter":          "gemini",
+		"model":            "gemini-2.5-flash",
+		"api_key":          secretKey,
+		"concurrency":      2,
+	}, "k-reenable-over-ext")
+	if reEnableOut.Status != domain.StatusExecuted {
+		t.Fatalf("re-enable over external credential failed: %+v", reEnableOut)
+	}
+	overSet := testkit.Result[tools.AdminTranscriptionSettingsOut](t, p.MustCall(admin, "document_text.admin_settings", m{}, ""))
+	if !overSet.Status.ExternalServiceActive || overSet.Status.EffectiveMode != transcribe.ModeBuiltin {
+		t.Fatalf("expected builtin override status, got %+v", overSet.Status)
+	}
+	me = testkit.Result[tools.MeOut](t, p.MustCall(dan, "me.get", m{}, ""))
+	if !me.DocumentTranscription {
+		t.Fatal("expected me.document_transcription=true while builtin overrides external credential")
+	}
+
+	// Disabling built-in falls back to external_service until the credential is revoked.
+	reDisableOut := p.MustCall(admin, "document_text.admin_update", m{
+		"expected_version": 4,
+		"enabled":          false,
+		"provider":         "gemini",
+		"adapter":          "gemini",
+		"model":            "gemini-2.5-flash",
+		"clear_api_key":    true,
+		"concurrency":      2,
+	}, "k-redisable-over-ext")
+	if reDisableOut.Status != domain.StatusExecuted {
+		t.Fatalf("re-disable failed: %+v", reDisableOut)
+	}
+	backToExt := testkit.Result[tools.AdminTranscriptionSettingsOut](t, p.MustCall(admin, "document_text.admin_settings", m{}, ""))
+	if !backToExt.Status.ExternalServiceActive || backToExt.Status.EffectiveMode != transcribe.ModeExternalService {
+		t.Fatalf("expected external_service after disabling builtin, got %+v", backToExt.Status)
 	}
 
 	_ = p.MustCall(admin, "service.revoke_credential", m{
@@ -268,6 +308,8 @@ func TestDocumentTranscriptionWorkerEndToEnd(t *testing.T) {
 			Text:         "## 第 1 頁\n\nCS101 Lecture Notes",
 			FinishReason: "stop",
 			Usage:        transcribe.Usage{Input: 120, Output: 45},
+			CostPUSD:     12_500_000,
+			Priced:       true,
 		})
 	}))
 	defer srv.Close()
@@ -277,7 +319,6 @@ func TestDocumentTranscriptionWorkerEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var workerSvc *transcribe.Service
 	c := testkit.NewCS101WithDeps(t, 1, func(d *tools.Deps) {
 		d.Secrets = kr
 		d.Transcriber = transcribe.New(transcribe.Options{
@@ -304,32 +345,48 @@ func TestDocumentTranscriptionWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("admin_update failed: %+v", upd)
 	}
 
-	// Upload a real single-page PDF document as Sato.
-	pdfBytes := testMinimalPDF(t, "CS101 Lecture Notes")
-	upOut := testkit.Result[tools.UploadURLOut](t, c.MustCall(c.Sato, "document.upload_url", m{
-		"course_id":    c.Course,
-		"kind":         "material",
-		"content_type": "application/pdf",
-	}, "k-up-url"))
-	key, ct, err := c.Blob.Redeem(strings.TrimPrefix(upOut.UploadURL, "http://lms.test"+blob.BlobPath), "PUT")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Blob.Put(context.Background(), key, ct, bytes.NewReader(pdfBytes), int64(len(pdfBytes))); err != nil {
-		t.Fatal(err)
+	// Issue a lingering external credential to verify built-in worker is not blocked.
+	if out := c.MustCall(admin, "service.issue_credential", m{
+		"scope": "document_text",
+		"label": "legacy-external",
+	}, "k-legacy-ext"); out.Status != domain.StatusExecuted {
+		t.Fatalf("issue legacy credential failed: %+v", out)
 	}
 
-	created := testkit.Result[tools.DocumentCreateOut](t, c.MustCall(c.Sato, "document.create", m{
-		"course_id": c.Course,
-		"kind":      "material",
-		"title":     "Week 1 Slides",
-		"files":     []m{{"upload_token": upOut.UploadToken, "filename": "week1.pdf"}},
-	}, "k-doc-create"))
+	uploadPDF := func(title, filename, keySuffix string) tools.DocumentCreateOut {
+		pdfBytes := testMinimalPDF(t, title)
+		upOut := testkit.Result[tools.UploadURLOut](t, c.MustCall(c.Sato, "document.upload_url", m{
+			"course_id":    c.Course,
+			"kind":         "material",
+			"content_type": "application/pdf",
+		}, "k-up-url-"+keySuffix))
+		key, ct, err := c.Blob.Redeem(strings.TrimPrefix(upOut.UploadURL, "http://lms.test"+blob.BlobPath), "PUT")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Blob.Put(context.Background(), key, ct, bytes.NewReader(pdfBytes), int64(len(pdfBytes))); err != nil {
+			t.Fatal(err)
+		}
+		return testkit.Result[tools.DocumentCreateOut](t, c.MustCall(c.Sato, "document.create", m{
+			"course_id": c.Course,
+			"kind":      "material",
+			"title":     title,
+			"files":     []m{{"upload_token": upOut.UploadToken, "filename": filename}},
+		}, "k-doc-create-"+keySuffix))
+	}
+
+	created := uploadPDF("Week 1 Slides", "week1.pdf", "active")
+	archived := uploadPDF("Archived Slides", "archived.pdf", "arch")
+	if out := c.MustCall(c.Sato, "document.archive", m{"course_id": c.Course, "document_id": archived.DocumentID}, "k-arch"); out.Status != domain.StatusExecuted {
+		t.Fatalf("archive document failed: %+v", out)
+	}
+	exhausted := uploadPDF("Exhausted Slides", "exhausted.pdf", "exh")
+	c.Exec(`UPDATE document_version_text SET attempts = 5 WHERE document_id = $1`, exhausted.DocumentID)
 
 	// Run Core's built-in transcription worker briefly against Postgres + Blob.
 	workerCtx, cancelWorker := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelWorker()
-	workerSvc = transcribe.New(transcribe.Options{
+	workerSvc := transcribe.New(transcribe.Options{
 		Pool:                  c.Pool,
 		Blob:                  c.Blob,
 		Secrets:               kr,
@@ -365,8 +422,19 @@ func TestDocumentTranscriptionWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("expected transcribed text done, got: %+v", txtOut)
 	}
 
+	exhOut := testkit.Result[tools.DocumentTextOut](t, c.MustCall(c.Sato, "document.text", m{
+		"course_id":   c.Course,
+		"document_id": exhausted.DocumentID,
+		"file_id":     exhausted.FileIDs[0],
+	}, ""))
+	if exhOut.Text.Status != "failed" || exhOut.Text.Reason == nil || *exhOut.Text.Reason != "attempts_exhausted" {
+		t.Fatalf("expected exhausted file to fail with attempts_exhausted, got: %+v", exhOut)
+	}
+
 	jobsRes := testkit.Result[tools.AdminTranscriptionJobsOut](t, c.MustCall(admin, "document_text.admin_jobs", m{"limit": 10}, ""))
-	if jobsRes.Summary.Succeeded24h != 1 || len(jobsRes.Jobs) != 1 || jobsRes.Jobs[0].InputTokens != 120 || jobsRes.Jobs[0].OutputTokens != 45 {
+	if jobsRes.Summary.Pending != 0 || jobsRes.Summary.Succeeded24h != 1 || jobsRes.Summary.Cost24hUSD != "0.012500" || jobsRes.Summary.Unpriced24h != 0 ||
+		len(jobsRes.Jobs) != 1 || jobsRes.Jobs[0].InputTokens != 120 || jobsRes.Jobs[0].OutputTokens != 45 ||
+		jobsRes.Jobs[0].CostUSD != "0.012500" || jobsRes.Jobs[0].Unpriced {
 		t.Fatalf("unexpected jobs output: %+v", jobsRes)
 	}
 }

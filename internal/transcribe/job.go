@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"mime"
 	"strings"
 	"sync"
@@ -94,6 +95,8 @@ type job struct {
 	inputTokens     int64
 	outputTokens    int64
 	reasoningTokens int64
+	costPUSD        int64
+	unpricedChunks  int32
 }
 
 type outcome struct {
@@ -370,7 +373,7 @@ func (j *job) transcribeRange(ctx context.Context, pdfData []byte, totalPages in
 		res, err := j.runner.Transcribe(cctx, req)
 		ccancel()
 		if res != nil {
-			j.addUsage(res.Usage)
+			j.addResult(res)
 		}
 
 		if err == nil {
@@ -458,6 +461,8 @@ func (j *job) finishJob(res outcome) {
 	inTok := j.inputTokens
 	outTok := j.outputTokens
 	reasonTok := j.reasoningTokens
+	costPUSD := j.costPUSD
+	unpricedChunks := j.unpricedChunks
 	j.mu.Unlock()
 
 	if res.pages != nil {
@@ -488,6 +493,8 @@ func (j *job) finishJob(res outcome) {
 		InputTokens:     inTok,
 		OutputTokens:    outTok,
 		ReasoningTokens: reasonTok,
+		CostPusd:        costPUSD,
+		UnpricedChunks:  unpricedChunks,
 		ErrorCode:       codePtr,
 		ErrorMessage:    msgPtr,
 		Now:             j.now().UTC(),
@@ -503,12 +510,23 @@ func (j *job) setPages(n int32) {
 	j.mu.Unlock()
 }
 
-func (j *job) addUsage(u Usage) {
+func (j *job) addResult(res *TranscribeResult) {
+	u := res.Usage
 	j.mu.Lock()
 	j.chunks++
 	j.inputTokens += u.Input + u.CacheRead + u.CacheWrite
 	j.outputTokens += u.Output
 	j.reasoningTokens += u.Reasoning
+	if res.CostPUSD > 0 {
+		if j.costPUSD > math.MaxInt64-res.CostPUSD {
+			j.costPUSD = math.MaxInt64
+		} else {
+			j.costPUSD += res.CostPUSD
+		}
+	}
+	if !res.Priced && j.unpricedChunks < math.MaxInt32 {
+		j.unpricedChunks++
+	}
 	j.mu.Unlock()
 }
 

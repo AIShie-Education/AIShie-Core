@@ -146,9 +146,23 @@ func (s *Service) Poke() {
 }
 
 // Active reports whether document transcription is currently available and how.
+// Explicit built-in settings take precedence over any lingering external
+// document_text service credentials so upgrading an existing installation does
+// not leave the built-in worker blocked.
 func (s *Service) Active(ctx context.Context, q dbq.Querier) (active bool, mode string, err error) {
 	if s == nil {
 		return false, ModeDisabled, nil
+	}
+	if s.enabledFlag && s.runtime != nil && s.secrets != nil {
+		st, err := q.GetDocumentTranscriptionSettings(ctx)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return false, ModeDisabled, err
+		}
+		if err == nil && st.Enabled && st.Provider != nil && st.Adapter != nil && st.Model != nil && st.ApiKeySealed != nil {
+			if _, openErr := s.secrets.Open(SecretBinding(), *st.ApiKeySealed); openErr == nil {
+				return true, ModeBuiltin, nil
+			}
+		}
 	}
 	svc := domain.ServiceDocumentText
 	now := s.now().UTC()
@@ -162,20 +176,7 @@ func (s *Service) Active(ctx context.Context, q dbq.Querier) (active bool, mode 
 	if ext {
 		return true, ModeExternalService, nil
 	}
-	if !s.enabledFlag || s.runtime == nil || s.secrets == nil {
-		return false, ModeDisabled, nil
-	}
-	st, err := q.GetDocumentTranscriptionSettings(ctx)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, ModeDisabled, nil
-	}
-	if err != nil {
-		return false, ModeDisabled, err
-	}
-	if !st.Enabled || st.Provider == nil || st.Adapter == nil || st.Model == nil || st.ApiKeySealed == nil {
-		return false, ModeDisabled, nil
-	}
-	return true, ModeBuiltin, nil
+	return false, ModeDisabled, nil
 }
 
 // Probe validates endpoint policy and forwards a lightweight connectivity check
@@ -349,6 +350,13 @@ func (s *Service) claimCycle(ctx context.Context, wg *sync.WaitGroup) (bool, err
 	batch := min(free, maxClaimBatch)
 	now := s.now().UTC()
 	until := now.Add(claimLease)
+
+	if err := q.ExhaustTexts(ctx, dbq.ExhaustTextsParams{
+		Now:         now,
+		MaxAttempts: maxTextAttempts,
+	}); err != nil {
+		return false, err
+	}
 
 	rows, err := q.ClaimTexts(ctx, dbq.ClaimTextsParams{
 		ClaimedUntil: &until,

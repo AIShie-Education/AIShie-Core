@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -113,11 +114,11 @@ func documentTranscriptionAdminSettings(d Deps) tool.Tool {
 			}
 			effectiveMode := transcribe.ModeDisabled
 			switch {
-			case extActive:
-				effectiveMode = transcribe.ModeExternalService
 			case d.Transcriber != nil && d.Transcriber.WorkerEnabled() && d.Transcriber.RuntimeConfigured() &&
 				view.Enabled && view.HasAPIKey && !view.APIKeyUnavailable && view.Provider != nil && view.Model != nil:
 				effectiveMode = transcribe.ModeBuiltin
+			case extActive:
+				effectiveMode = transcribe.ModeExternalService
 			}
 			secretsWritable := d.Secrets != nil && d.Secrets.CanSeal()
 			return AdminTranscriptionSettingsOut{
@@ -403,11 +404,13 @@ type AdminTranscriptionJobsIn struct {
 }
 
 type AdminTranscriptionSummary struct {
-	Pending      int64 `json:"pending"`
-	Running      int64 `json:"running"`
-	Succeeded24h int64 `json:"succeeded_24h"`
-	Failed24h    int64 `json:"failed_24h"`
-	Skipped24h   int64 `json:"skipped_24h"`
+	Pending      int64  `json:"pending"`
+	Running      int64  `json:"running"`
+	Succeeded24h int64  `json:"succeeded_24h"`
+	Failed24h    int64  `json:"failed_24h"`
+	Skipped24h   int64  `json:"skipped_24h"`
+	Cost24hUSD   string `json:"cost_24h_usd"`
+	Unpriced24h  int64  `json:"unpriced_24h"`
 }
 
 type AdminTranscriptionJobView struct {
@@ -432,11 +435,21 @@ type AdminTranscriptionJobView struct {
 	InputTokens     int64      `json:"input_tokens"`
 	OutputTokens    int64      `json:"output_tokens"`
 	ReasoningTokens int64      `json:"reasoning_tokens"`
+	CostUSD         string     `json:"cost_usd"`
+	Unpriced        bool       `json:"unpriced"`
 	ErrorCode       *string    `json:"error_code"`
 	ErrorMessage    *string    `json:"error_message"`
 	StartedAt       time.Time  `json:"started_at"`
 	HeartbeatAt     time.Time  `json:"heartbeat_at"`
 	FinishedAt      *time.Time `json:"finished_at"`
+}
+
+func formatCostUSD(pusd int64) string {
+	if pusd <= 0 {
+		return "0.000000"
+	}
+	micro := (pusd + 500_000) / 1_000_000
+	return fmt.Sprintf("%d.%06d", micro/1_000_000, micro%1_000_000)
 }
 
 type AdminTranscriptionJobsOut struct {
@@ -522,6 +535,8 @@ func documentTranscriptionAdminJobs() tool.Tool {
 					InputTokens:     r.InputTokens,
 					OutputTokens:    r.OutputTokens,
 					ReasoningTokens: r.ReasoningTokens,
+					CostUSD:         formatCostUSD(r.CostPusd),
+					Unpriced:        r.UnpricedChunks > 0,
 					ErrorCode:       r.ErrorCode,
 					ErrorMessage:    r.ErrorMessage,
 					StartedAt:       r.StartedAt,
@@ -537,6 +552,8 @@ func documentTranscriptionAdminJobs() tool.Tool {
 					Succeeded24h: sumRow.Succeeded24h,
 					Failed24h:    sumRow.Failed24h,
 					Skipped24h:   sumRow.Skipped24h,
+					Cost24hUSD:   formatCostUSD(sumRow.Cost24hPusd),
+					Unpriced24h:  sumRow.Unpriced24h,
 				},
 				Jobs:    jobs,
 				HasMore: hasMore,
