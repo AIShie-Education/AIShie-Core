@@ -86,6 +86,8 @@ SET state = sqlc.arg(state),
     input_tokens = sqlc.arg(input_tokens),
     output_tokens = sqlc.arg(output_tokens),
     reasoning_tokens = sqlc.arg(reasoning_tokens),
+    cost_pusd = sqlc.arg(cost_pusd),
+    unpriced_chunks = sqlc.arg(unpriced_chunks),
     error_code = sqlc.narg(error_code),
     error_message = sqlc.narg(error_message),
     heartbeat_at = sqlc.arg(now),
@@ -106,11 +108,17 @@ WHERE finished_at IS NOT NULL AND finished_at < $1;
 
 -- name: CountDocumentTranscriptionSummary :one
 SELECT
-    (SELECT count(*)::bigint FROM document_version_text t WHERE t.status = 'pending') AS pending,
+    (SELECT count(*)::bigint
+     FROM document_version_text t
+     JOIN document d ON d.id = t.document_id
+     JOIN course c ON c.id = t.course_id
+     WHERE t.status = 'pending' AND d.status = 'active' AND c.status <> 'archived') AS pending,
     count(*) FILTER (WHERE j.state = 'running')::bigint AS running,
     count(*) FILTER (WHERE j.state = 'succeeded' AND j.started_at >= sqlc.arg(since))::bigint AS succeeded_24h,
     count(*) FILTER (WHERE j.state = 'failed' AND j.started_at >= sqlc.arg(since))::bigint AS failed_24h,
-    count(*) FILTER (WHERE j.state = 'skipped' AND j.started_at >= sqlc.arg(since))::bigint AS skipped_24h
+    count(*) FILTER (WHERE j.state = 'skipped' AND j.started_at >= sqlc.arg(since))::bigint AS skipped_24h,
+    COALESCE(sum(j.cost_pusd) FILTER (WHERE j.started_at >= sqlc.arg(since)), 0)::bigint AS cost_24h_pusd,
+    count(*) FILTER (WHERE j.unpriced_chunks > 0 AND j.started_at >= sqlc.arg(since))::bigint AS unpriced_24h
 FROM document_transcription_job j;
 
 -- name: ListDocumentTranscriptionJobs :many
@@ -118,6 +126,7 @@ SELECT j.id, j.version_id, j.file_id, j.course_id, c.code AS course_code, c.sect
        c.title AS course_title, j.document_id, d.title AS document_title,
        j.filename, j.media_type, j.byte_size, j.state, j.attempts, j.provider, j.model,
        j.pages, j.chunks, j.input_tokens, j.output_tokens, j.reasoning_tokens,
+       j.cost_pusd, j.unpriced_chunks,
        j.error_code, j.error_message, j.started_at, j.heartbeat_at, j.finished_at
 FROM document_transcription_job j
 JOIN course c ON c.id = j.course_id

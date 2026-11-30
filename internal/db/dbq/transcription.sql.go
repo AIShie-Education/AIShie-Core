@@ -14,11 +14,17 @@ import (
 
 const countDocumentTranscriptionSummary = `-- name: CountDocumentTranscriptionSummary :one
 SELECT
-    (SELECT count(*)::bigint FROM document_version_text t WHERE t.status = 'pending') AS pending,
+    (SELECT count(*)::bigint
+     FROM document_version_text t
+     JOIN document d ON d.id = t.document_id
+     JOIN course c ON c.id = t.course_id
+     WHERE t.status = 'pending' AND d.status = 'active' AND c.status <> 'archived') AS pending,
     count(*) FILTER (WHERE j.state = 'running')::bigint AS running,
     count(*) FILTER (WHERE j.state = 'succeeded' AND j.started_at >= $1)::bigint AS succeeded_24h,
     count(*) FILTER (WHERE j.state = 'failed' AND j.started_at >= $1)::bigint AS failed_24h,
-    count(*) FILTER (WHERE j.state = 'skipped' AND j.started_at >= $1)::bigint AS skipped_24h
+    count(*) FILTER (WHERE j.state = 'skipped' AND j.started_at >= $1)::bigint AS skipped_24h,
+    COALESCE(sum(j.cost_pusd) FILTER (WHERE j.started_at >= $1), 0)::bigint AS cost_24h_pusd,
+    count(*) FILTER (WHERE j.unpriced_chunks > 0 AND j.started_at >= $1)::bigint AS unpriced_24h
 FROM document_transcription_job j
 `
 
@@ -28,6 +34,8 @@ type CountDocumentTranscriptionSummaryRow struct {
 	Succeeded24h int64
 	Failed24h    int64
 	Skipped24h   int64
+	Cost24hPusd  int64
+	Unpriced24h  int64
 }
 
 func (q *Queries) CountDocumentTranscriptionSummary(ctx context.Context, since time.Time) (CountDocumentTranscriptionSummaryRow, error) {
@@ -39,6 +47,8 @@ func (q *Queries) CountDocumentTranscriptionSummary(ctx context.Context, since t
 		&i.Succeeded24h,
 		&i.Failed24h,
 		&i.Skipped24h,
+		&i.Cost24hPusd,
+		&i.Unpriced24h,
 	)
 	return i, err
 }
@@ -86,11 +96,13 @@ SET state = $1,
     input_tokens = $4,
     output_tokens = $5,
     reasoning_tokens = $6,
-    error_code = $7,
-    error_message = $8,
-    heartbeat_at = $9,
-    finished_at = $9
-WHERE id = $10 AND state = 'running'
+    cost_pusd = $7,
+    unpriced_chunks = $8,
+    error_code = $9,
+    error_message = $10,
+    heartbeat_at = $11,
+    finished_at = $11
+WHERE id = $12 AND state = 'running'
 `
 
 type FinishDocumentTranscriptionJobParams struct {
@@ -100,6 +112,8 @@ type FinishDocumentTranscriptionJobParams struct {
 	InputTokens     int64
 	OutputTokens    int64
 	ReasoningTokens int64
+	CostPusd        int64
+	UnpricedChunks  int32
 	ErrorCode       *string
 	ErrorMessage    *string
 	Now             time.Time
@@ -114,6 +128,8 @@ func (q *Queries) FinishDocumentTranscriptionJob(ctx context.Context, arg Finish
 		arg.InputTokens,
 		arg.OutputTokens,
 		arg.ReasoningTokens,
+		arg.CostPusd,
+		arg.UnpricedChunks,
 		arg.ErrorCode,
 		arg.ErrorMessage,
 		arg.Now,
@@ -301,6 +317,7 @@ SELECT j.id, j.version_id, j.file_id, j.course_id, c.code AS course_code, c.sect
        c.title AS course_title, j.document_id, d.title AS document_title,
        j.filename, j.media_type, j.byte_size, j.state, j.attempts, j.provider, j.model,
        j.pages, j.chunks, j.input_tokens, j.output_tokens, j.reasoning_tokens,
+       j.cost_pusd, j.unpriced_chunks,
        j.error_code, j.error_message, j.started_at, j.heartbeat_at, j.finished_at
 FROM document_transcription_job j
 JOIN course c ON c.id = j.course_id
@@ -341,6 +358,8 @@ type ListDocumentTranscriptionJobsRow struct {
 	InputTokens     int64
 	OutputTokens    int64
 	ReasoningTokens int64
+	CostPusd        int64
+	UnpricedChunks  int32
 	ErrorCode       *string
 	ErrorMessage    *string
 	StartedAt       time.Time
@@ -384,6 +403,8 @@ func (q *Queries) ListDocumentTranscriptionJobs(ctx context.Context, arg ListDoc
 			&i.InputTokens,
 			&i.OutputTokens,
 			&i.ReasoningTokens,
+			&i.CostPusd,
+			&i.UnpricedChunks,
 			&i.ErrorCode,
 			&i.ErrorMessage,
 			&i.StartedAt,

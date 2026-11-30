@@ -63,6 +63,9 @@ type TranscribeResult struct {
 	Text         string `json:"text"`
 	FinishReason string `json:"finish_reason"`
 	Usage        Usage  `json:"usage"`
+	CostPUSD     int64  `json:"cost_pusd"`
+	Priced       bool   `json:"priced"`
+	PriceVersion string `json:"price_version,omitempty"`
 }
 
 // ProbeResult is returned by POST /runtime/api/v1/services/core/transcribe/probe.

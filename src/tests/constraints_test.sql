@@ -3173,6 +3173,24 @@ SELECT pg_temp.ok('valid succeeded job and built-in worker text claim without cr
     WHERE version_id = '00000000-0000-0000-0000-0000000036f1'
       AND file_id = '00000000-0000-0000-0000-0000000036d1' $q$);
 
+SELECT pg_temp.fails('negative transcription job cost_pusd is rejected', '23514', $q$
+    INSERT INTO document_transcription_job (version_id, file_id, course_id, document_id, filename, media_type, byte_size,
+                                            state, attempts, cost_pusd, started_at, heartbeat_at)
+    VALUES ('00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036d1',
+            '00000000-0000-0000-0000-000000000041', '00000000-0000-0000-0000-0000000036e1',
+            'slides.pdf', 'application/pdf', 10, 'running', 1, -1, now(), now()) $q$);
+SELECT pg_temp.fails('negative transcription job unpriced_chunks is rejected', '23514', $q$
+    INSERT INTO document_transcription_job (version_id, file_id, course_id, document_id, filename, media_type, byte_size,
+                                            state, attempts, unpriced_chunks, started_at, heartbeat_at)
+    VALUES ('00000000-0000-0000-0000-0000000036f1', '00000000-0000-0000-0000-0000000036d1',
+            '00000000-0000-0000-0000-000000000041', '00000000-0000-0000-0000-0000000036e1',
+            'slides.pdf', 'application/pdf', 10, 'running', 1, -1, now(), now()) $q$);
+SELECT pg_temp.ok('non-negative transcription job cost_pusd and unpriced_chunks update succeeds', $q$
+    UPDATE document_transcription_job
+    SET cost_pusd = 2500000, unpriced_chunks = 0
+    WHERE version_id = '00000000-0000-0000-0000-0000000036f1'
+      AND file_id = '00000000-0000-0000-0000-0000000036d1' $q$);
+
 \o
 ROLLBACK;
 \echo 'All checks passed.'
