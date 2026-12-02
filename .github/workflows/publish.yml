@@ -1,18 +1,18 @@
 name: Publish
 
-# A green push to main, published for edge. ci.yml calls this once every
-# check on the commit has passed, and nothing else does.
+# A green push to main, published as static binaries for AIShie-Deploy. ci.yml
+# calls this once every check on the commit has passed, and nothing else does.
 #
-# It builds the image of the commit CI checked and pushes it as :sha-<commit>.
-# If that commit is still main's tip, it moves :edge to it and deploys it to
-# the edge environment through deploy.yml; a run that main has moved past
-# publishes its image and stops there, so edge never goes backwards.
+# It builds static linux/amd64 and linux/arm64 binaries with SHA-256 checksums
+# and keeps a short-lived workflow artifact. If this commit is still main's tip,
+# it moves the rolling `edge` pre-release assets to it and sends a
+# repository_dispatch event to AIShie-Education/AIShie-Deploy.
 
 on:
   workflow_call:
 
 permissions:
-  contents: read
+  contents: write
 
 # Each run block is bash with -o pipefail: a pipeline fails when any command
 # in it does, not only when its last one does.
@@ -20,32 +20,24 @@ defaults:
   run:
     shell: bash
 
-env:
-  IMAGE: ghcr.io/aishie-education/aishie-core
-
 jobs:
-  image:
+  artifacts:
+    name: Build static binaries & notify Packer
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    # One at a time. A newer commit waits for the one being published rather
-    # than cutting it off half way through moving :edge. Of the commits
-    # waiting, GitHub keeps the newest and cancels the others, which are then
-    # not published: main's tip has what they had.
+    timeout-minutes: 20
+    # One at a time so the rolling `edge` pre-release never moves backwards.
     concurrency:
       group: publish-main
       cancel-in-progress: false
     permissions:
-      contents: read
-      packages: write # push to GHCR
-    outputs:
-      image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-      tip: ${{ steps.edge.outputs.tip }}
-      migrations: ${{ steps.meta.outputs.migrations }}
-      since: ${{ steps.meta.outputs.prev }}
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # git describe and the migration list need the tags
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
       - id: meta
         name: Version, commit and migrations
         run: |
@@ -55,54 +47,92 @@ jobs:
             echo "date=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)"
             scripts/release-notes.sh "$GITHUB_SHA"
           } | tee -a "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.IMAGE }}:sha-${{ steps.meta.outputs.commit }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-            COMMIT=${{ steps.meta.outputs.commit }}
-            DATE=${{ steps.meta.outputs.date }}
-          provenance: mode=max
-          sbom: true
-      - id: edge
-        name: Move :edge, if this is still main's tip
+      - name: Build static binaries
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          DATE: ${{ steps.meta.outputs.date }}
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          ldflags="-s -w -X github.com/AIShie-Education/AIShie-Core/internal/version.Version=${VERSION} -X github.com/AIShie-Education/AIShie-Core/internal/version.Commit=${COMMIT} -X github.com/AIShie-Education/AIShie-Core/internal/version.Date=${DATE}"
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "$ldflags" \
+              -o "$out/aishie-core-linux-$arch" ./cmd/aishie-core
+          done
+          cp "$out/aishie-core-linux-amd64" "$out/aishie-core"
+          (cd "$out" && sha256sum aishie-core aishie-core-linux-amd64 aishie-core-linux-arm64 > aishie-core.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aishie-core-${{ github.sha }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 7
+      - id: edge
+        name: Update rolling edge pre-release, if still main's tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          MIGRATIONS: ${{ steps.meta.outputs.migrations }}
+          PREV: ${{ steps.meta.outputs.prev }}
         run: |
           tip=$(git ls-remote origin refs/heads/main | cut -f1)
           [ -n "$tip" ] || { echo "::error::origin has no main to compare with"; exit 1; }
-          if [ "$tip" = "$GITHUB_SHA" ]; then
-            docker buildx imagetools create --tag "$IMAGE:edge" "$IMAGE@$DIGEST"
-            echo "tip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "main has moved on to $tip; its own run moves :edge and deploys it"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on to $tip; its own run updates edge"
             echo "tip=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-
-  edge:
-    needs: image
-    if: needs.image.outputs.tip == 'true'
-    permissions:
-      contents: read
-      packages: read
-    uses: ./.github/workflows/deploy.yml
-    with:
-      environment: edge
-      image: ${{ needs.image.outputs.image }}
-      migrations: ${{ needs.image.outputs.migrations }}
-      since: ${{ needs.image.outputs.since }}
-    secrets: inherit # the deploy target's credentials: see deploy.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f edge "$GITHUB_SHA"
+          git push --force origin refs/tags/edge
+          notes="$RUNNER_TEMP/edge-notes.md"
+          {
+            echo "Rolling \`edge\` build from \`main\` (\`$VERSION\`, commit \`$COMMIT\`, \`$GITHUB_SHA\`)."
+            echo
+            if [ -n "$MIGRATIONS" ]; then
+              echo "New migrations${PREV:+ since $PREV}:"
+              for m in $MIGRATIONS; do echo "- \`$m\`"; done
+            else
+              echo "No new migrations${PREV:+ since $PREV}."
+            fi
+          } > "$notes"
+          out="$RUNNER_TEMP/out"
+          if gh release view edge > /dev/null 2>&1; then
+            gh release edit edge --prerelease --latest=false --title "edge ($VERSION)" --notes-file "$notes"
+            gh release upload edge \
+              "$out/aishie-core" \
+              "$out/aishie-core-linux-amd64" \
+              "$out/aishie-core-linux-arm64" \
+              "$out/aishie-core.sha256" \
+              --clobber
+          else
+            gh release create edge \
+              "$out/aishie-core" \
+              "$out/aishie-core-linux-amd64" \
+              "$out/aishie-core-linux-arm64" \
+              "$out/aishie-core.sha256" \
+              --prerelease --latest=false --verify-tag \
+              --title "edge ($VERSION)" --notes-file "$notes"
+          fi
+          echo "tip=true" >> "$GITHUB_OUTPUT"
+      - name: Trigger AIShie-Deploy Packer (repository_dispatch)
+        if: steps.edge.outputs.tip == 'true'
+        env:
+          DISPATCH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN || secrets.AISHIE_PACKER_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "::notice::DEPLOY_DISPATCH_TOKEN is not set (cross-repo repository_dispatch requires a fine-grained PAT with Contents read/write on AIShie-Education/AIShie-Deploy); skipping"
+            exit 0
+          fi
+          GH_TOKEN="$DISPATCH_TOKEN" gh api repos/AIShie-Education/AIShie-Deploy/dispatches \
+            --method POST \
+            -f event_type=upstream-edge \
+            -f "client_payload[repo]=$GITHUB_REPOSITORY" \
+            -f "client_payload[channel]=edge" \
+            -f "client_payload[tag]=edge" \
+            -f "client_payload[version]=$VERSION" \
+            -f "client_payload[sha]=$GITHUB_SHA"

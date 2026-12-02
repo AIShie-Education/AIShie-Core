@@ -134,12 +134,8 @@ sqlc-check: ## fail if the generated code is out of date
 vuln: ## known vulnerabilities in dependencies
 	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-.PHONY: docker
-docker: ## build the image locally; never pushes
-	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) -t aishie-core:dev .
-
 .PHONY: ci
-ci: lint script-test sqlc-check db-test-sql test e2e ## everything CI runs, except docker, test-s3 and vuln
+ci: lint script-test sqlc-check db-test-sql test e2e ## everything CI runs, except test-s3 and vuln
 
 .PHONY: dev-db
 dev-db: ## Postgres in Docker, for machines without a local server
