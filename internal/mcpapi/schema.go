@@ -33,11 +33,12 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 		}
 
 		if p, _ := s["properties"].(map[string]any); p != nil {
-			if op.Tool.Name == "grade.apply_peer" {
+			switch op.Tool.Name {
+			case "grade.apply_peer":
 				// Strip internal proposal-pin fields so models never send them.
 				delete(p, "form_version")
 				delete(p, "grades")
-			} else if op.Tool.Name == "assignment.delete" {
+			case "assignment.delete":
 				// Confirm echoes the opaque counts object returned by delete_preview.
 				if _, has := p["confirm"]; has {
 					p["confirm"] = map[string]any{"type": "object"}
