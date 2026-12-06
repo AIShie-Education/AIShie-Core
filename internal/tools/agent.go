@@ -102,7 +102,7 @@ func agentCreate(d Deps) tool.Tool {
 			"It can do nothing until you bring it into a course where you are seated (member.add_delegate), and there it " +
 			"acts only as your delegate, never with more than your own seat. It is yours for good: nobody gives it another " +
 			"owner. A person may have a limited number of agents that are not suspended.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "POST", Pattern: "/v1/me/agents"},
 		Resolve: noTarget[AgentCreateIn]("actor"),
 		Execute: func(ctx context.Context, ec *tool.ExecCtx, in AgentCreateIn) (ActorOut, error) {
@@ -174,7 +174,7 @@ func agentList(d Deps) tool.Tool {
 		Description: "Your own agents, oldest first: their standing, when each was last seen, how many courses each is seated " +
 			"in, and how many requests to seat one wait for a decision; with how many you may have, and whether you may " +
 			"register one yourself.",
-		Kind: tool.Read, Gate: self,
+		Kind: tool.Read, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "GET", Pattern: "/v1/me/agents"},
 		Resolve: noTarget[Empty]("actor"),
 		Query: func(ctx context.Context, rc *tool.ReadCtx, _ Empty) (AgentListOut, error) {
@@ -242,7 +242,7 @@ func agentGet() tool.Tool {
 		Description: "One of your agents: how it is hosted, its standing, whether people in the site may ask it now, when " +
 			"it was last seen, the courses it is seated in with what it may do in each, and the requests to seat it that " +
 			"wait for a decision.",
-		Kind: tool.Read, Gate: self,
+		Kind: tool.Read, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "GET", Pattern: "/v1/me/agents/{actor_id}"},
 		Resolve: agentTarget(func(in AgentIDIn) uuid.UUID { return in.ActorID }),
 		Query: func(ctx context.Context, rc *tool.ReadCtx, in AgentIDIn) (AgentGetOut, error) {
@@ -312,7 +312,7 @@ func agentUpdate() tool.Tool {
 		Name: "agent.update",
 		Description: "Rename one of your agents. How it is hosted never changes (hosting_fixed). Whether people in the " +
 			"site ask it is set by nobody: they ask a runtime agent while the site's runtime hosts it, and never an mcp agent.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "POST", Pattern: "/v1/me/agents/{actor_id}"},
 		Resolve: agentTarget(func(in AgentUpdateIn) uuid.UUID { return in.ActorID }),
 		Execute: func(ctx context.Context, ec *tool.ExecCtx, in AgentUpdateIn) (OK, error) {
@@ -344,7 +344,7 @@ func agentSuspend() tool.Tool {
 		Name: "agent.suspend",
 		Description: "Suspend one of your agents: every call it makes is denied, in every course, until you reactivate it. " +
 			"Its seats, tokens and history are kept. An agent that is suspended does not count against how many you may have.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "POST", Pattern: "/v1/me/agents/{actor_id}/suspend"},
 		Resolve: agentTarget(func(in AgentIDIn) uuid.UUID { return in.ActorID }),
 		Execute: func(ctx context.Context, ec *tool.ExecCtx, in AgentIDIn) (OK, error) {
@@ -369,7 +369,7 @@ func agentReactivate(d Deps) tool.Tool {
 		Name: "agent.reactivate",
 		Description: "Lift a suspension you made of one of your agents. A suspension an administrator made is theirs to " +
 			"lift. It counts against how many agents you may have again, and is refused if you have as many already.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "POST", Pattern: "/v1/me/agents/{actor_id}/reactivate"},
 		Resolve: agentTarget(func(in AgentIDIn) uuid.UUID { return in.ActorID }),
 		Execute: func(ctx context.Context, ec *tool.ExecCtx, in AgentIDIn) (OK, error) {
@@ -410,7 +410,7 @@ func agentIssueToken() tool.Tool {
 			"a bearer token). The token is returned once and only its hash is kept. Whoever holds it acts as the agent: as " +
 			"your delegate, never with more than your own seat. A runtime agent is refused (hosted_by_runtime): the site's " +
 			"agent runtime alone holds its token, and you hold none.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP:      tool.Route{Method: "POST", Pattern: "/v1/me/agents/{actor_id}/tokens"},
 		SecretOut: []string{"token"},
 		Resolve:   agentTarget(func(in AgentIssueTokenIn) uuid.UUID { return in.ActorID }),
@@ -437,7 +437,7 @@ func agentListCredentials() tool.Tool {
 		Description: "One of your agents' tokens, newest first, with their label, prefix, issuer, expiry and last use, " +
 			"revoked ones included; a runtime agent's are those issued to the site's agent runtime (issued_to agent_runtime). " +
 			"Secrets are never shown.",
-		Kind: tool.Read, Gate: self,
+		Kind: tool.Read, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "GET", Pattern: "/v1/me/agents/{actor_id}/credentials"},
 		Resolve: agentTarget(func(in AgentIDIn) uuid.UUID { return in.ActorID }),
 		Query: func(ctx context.Context, rc *tool.ReadCtx, in AgentIDIn) (CredentialListOut, error) {
@@ -461,7 +461,7 @@ func agentRevokeCredential() tool.Tool {
 		Description: "Revoke one of your agents' tokens — one that has leaked, or a tool you no longer use — without " +
 			"suspending the agent. It takes effect on the token's next use. Revoking a runtime agent's token stops the " +
 			"site's runtime hosting it, and people asking it in the site, until the runtime is given another.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP:    tool.Route{Method: "POST", Pattern: "/v1/me/agents/{actor_id}/credentials/{credential_id}/revoke"},
 		Resolve: agentTarget(func(in AgentRevokeCredentialIn) uuid.UUID { return in.ActorID }),
 		Execute: func(ctx context.Context, ec *tool.ExecCtx, in AgentRevokeCredentialIn) (OK, error) {
@@ -495,7 +495,7 @@ func agentWithdraw() tool.Tool {
 		Description: "Take one of your agents out of a course: its seat is removed, and whatever it had proposed that " +
 			"nobody has decided is cancelled. Everything it did stays on record. Bringing it in again is a new seat: for " +
 			"the agent, a fresh start. An archived course takes no changes, this one included.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP: tool.Route{Method: "POST", Pattern: "/v1/me/agents/{actor_id}/courses/{course_id}/withdraw"},
 		Resolve: func(ctx context.Context, q dbq.Querier, in AgentWithdrawIn) (tool.Target, error) {
 			// The course is named, so an archived one refuses the call as it

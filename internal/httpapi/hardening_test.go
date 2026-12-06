@@ -115,8 +115,8 @@ func TestABatchIsNotManyCallsForThePriceOfOne(t *testing.T) {
 	c, yuki := a.c, a.c.Students[0]
 	student := a.tokenFor(yuki.Actor)
 	grade := func(id int) string {
-		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"grade_submit","arguments":`+
-			`{"course_id":%q,"submission_id":%q,"score":100,"idempotency_key":"batch-%d"}}}`, id, c.Course, yuki.HW3, id)
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"grade_write","arguments":`+
+			`{"action":"submit","course_id":%q,"submission_id":%q,"score":100,"idempotency_key":"batch-%d"}}}`, id, c.Course, yuki.HW3, id)
 	}
 	// No Mcp-Protocol-Version header: from a client that names no version,
 	// the SDK itself would take a batch.

@@ -218,7 +218,7 @@ func peerReviewSubmit() tool.Tool {
 			"other's (people_only). Only while the window is open for their group (window_not_open, window_closed), and only " +
 			"by a member of the group's circle (not_in_circle). Written again while it is open, the new sheet replaces the " +
 			"old, which is kept. Those who grade read it, with who wrote it; no other student does.",
-		Kind: tool.Write, Gate: writeSubmissions,
+		Kind: tool.Write, Gate: humanOnly(writeSubmissions),
 		HTTP:  tool.Route{Method: "POST", Pattern: "/v1/courses/{course_id}/assignments/{assignment_id}/peer-reviews"},
 		Check: func(in PeerReviewSubmitIn) error { return in.check() },
 		// The rater is the caller, known only as the call runs: sheetFor

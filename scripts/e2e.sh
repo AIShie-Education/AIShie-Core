@@ -1298,21 +1298,21 @@ mcp() { # JSON-RPC body → $WORK/body
 }
 [ "$(mcp not-a-token '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')" = 401 ] || fail "MCP accepted a bad token"
 [ "$(mcp "$GRADER" '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')" = 200 ] || fail "tools/list: $(cat "$WORK/body")"
-json "$WORK/body" '"grade_submit" in [t["name"] for t in d["result"]["tools"]] or sys.exit("grade_submit is not offered over MCP")' >/dev/null
-json "$WORK/body" '{"conversation_upload_url", "conversation_attachment"} <= {t["name"] for t in d["result"]["tools"]} or sys.exit("a message'"'"'s files are not reached over MCP")' >/dev/null
-echo "  tools/list offers $(json "$WORK/body" 'len(d["result"]["tools"])') tools, grade_submit among them"
+json "$WORK/body" '"grade_write" in [t["name"] for t in d["result"]["tools"]] or sys.exit("grade_write is not offered over MCP")' >/dev/null
+json "$WORK/body" 'any(t["name"] == "conversation_read" and {"upload_url", "attachment"} <= set(t["inputSchema"]["properties"]["view"]["enum"]) for t in d["result"]["tools"]) or sys.exit("a message'"'"'s files are not reached over MCP")' >/dev/null
+echo "  tools/list offers $(json "$WORK/body" 'len(d["result"]["tools"])') tools, grade_write among them"
 # The revision REST made earlier, replayed over MCP with the same key and
 # what it revises, as an argument there: one action, two doors.
-CALL="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"grade_submit\",\"arguments\":{\"course_id\":\"$COURSE\",\"submission_id\":\"$SUB\",\"score\":85,\"feedback\":\"Clear thesis; the second section needs evidence for its claim.\",\"idempotency_key\":\"yuki-hw3-r1\",\"revises\":\"$FIRST\"}}}"
+CALL="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"grade_write\",\"arguments\":{\"action\":\"submit\",\"course_id\":\"$COURSE\",\"submission_id\":\"$SUB\",\"score\":85,\"feedback\":\"Clear thesis; the second section needs evidence for its claim.\",\"idempotency_key\":\"yuki-hw3-r1\",\"revises\":\"$FIRST\"}}}"
 [ "$(mcp "$GRADER" "$CALL")" = 200 ] || fail "tools/call: $(cat "$WORK/body")"
 [ "$(json "$WORK/body" 'd["result"]["structuredContent"]["action_id"]')" = "$ACTION" ] || fail "MCP and REST did not reach the same action: $(cat "$WORK/body")"
 [ "$(json "$WORK/body" 'd["result"]["structuredContent"]["replayed"]')" = True ] || fail "not a replay"
-echo "  grade_submit over MCP with REST's idempotency key and revision replays REST's action: one tool layer"
+echo "  grade_write over MCP with REST's idempotency key and revision replays REST's action: one tool layer"
 # Sato's mcp agent, which nobody asks in the site, works over MCP with his
 # token for it: told it is an mcp agent, and reading its seat.
-[ "$(mcp "$HELPER" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"me_get","arguments":{}}}')" = 200 ] || fail "me_get: $(cat "$WORK/body")"
+[ "$(mcp "$HELPER" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"me_read","arguments":{"view":"profile"}}}')" = 200 ] || fail "me_read profile: $(cat "$WORK/body")"
 [ "$(json "$WORK/body" 'd["result"]["structuredContent"]["result"]["hosting"]')" = mcp ] || fail "the mcp agent over MCP: $(cat "$WORK/body")"
-[ "$(mcp "$HELPER" '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"me_memberships","arguments":{}}}')" = 200 ] || fail "me_memberships: $(cat "$WORK/body")"
+[ "$(mcp "$HELPER" '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"me_read","arguments":{"view":"memberships"}}}')" = 200 ] || fail "me_read memberships: $(cat "$WORK/body")"
 [ "$(json "$WORK/body" '[s["member_id"] for s in d["result"]["structuredContent"]["result"]["memberships"]]')" = "['$HELPER_M']" ] ||
   fail "the mcp agent's seats over MCP: $(cat "$WORK/body")"
 [ "$(mcp "$HELPER" '{"jsonrpc":"2.0","id":5,"method":"tools/list"}')" = 200 ] || fail "tools/list: $(cat "$WORK/body")"

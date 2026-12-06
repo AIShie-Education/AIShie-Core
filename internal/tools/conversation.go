@@ -983,7 +983,7 @@ func conversationAnswer(d Deps) tool.Tool {
 			"reviewed after, or waits for a person's approval; one that waits is checked again when approved, and refused " +
 			"then if the conversation has moved on. An answer that failed, was rejected or was sent back for changes may be " +
 			"written again, under a new idempotency key; one sent back names it in revises (the Revises header over REST).",
-		Kind: tool.Write, Gate: answers,
+		Kind: tool.Write, Gate: agentOnly(answers),
 		// Its owner judges an agent's answer where they decide actions
 		// here without anyone's confirmation: no person answers, so that
 		// is what judging an answer is.
@@ -1979,7 +1979,7 @@ func conversationInbox() tool.Tool {
 			"nothing waits up to that many seconds for a question, and answers as soon as one comes: call it again at " +
 			"once each time it answers. An empty answer that comes back well before wait_s means the server would not " +
 			"wait just then; call again after a pause.",
-		Kind: tool.Read, Gate: answers,
+		Kind: tool.Read, Gate: agentOnly(answers),
 		HTTP: tool.Route{Method: "GET", Pattern: "/v1/courses/{course_id}/conversations/inbox"},
 		Resolve: func(_ context.Context, _ dbq.Querier, in ConversationInboxIn) (tool.Target, error) {
 			return tool.Target{CourseID: in.CourseID, Type: "conversation"}, nil

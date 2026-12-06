@@ -82,7 +82,7 @@ func memberResetPassword() tool.Tool {
 			"department (administers), signing in by no identity provider (sso_linked), and with a login ID or an " +
 			"email to sign in with (no_sign_in_name); and whose seat holds nothing you do not (beyond_your_seat). " +
 			"Anyone else's is an administrator's to reset (actor.invite).",
-		Kind: tool.Write, Gate: manageMembers,
+		Kind: tool.Write, Gate: humanOnly(manageMembers),
 		HTTP:      tool.Route{Method: "POST", Pattern: "/v1/courses/{course_id}/members/{member_id}/reset-password"},
 		SecretOut: []string{"temporary_password"},
 		// The student's account is within the caller's reach only if the

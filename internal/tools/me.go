@@ -495,7 +495,7 @@ func credentialIssueToken() tool.Tool {
 			"for tools and scripts (agent.create, then agent.issue_token). A runtime agent is refused too " +
 			"(hosted_by_runtime): its one token is the one the site's agent runtime holds. The token is returned once and " +
 			"only its hash is kept: retrying this call returns the credential but not the token again.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: agentOnly(self),
 		HTTP:      tool.Route{Method: "POST", Pattern: "/v1/me/credentials/tokens"},
 		SecretOut: []string{"token"},
 		Resolve:   noTarget[IssueTokenIn]("credential"),
@@ -542,7 +542,7 @@ func credentialSetPassword() tool.Tool {
 			"call a person whose password someone else set (member.reset_password) may make: every other is refused " +
 			"(password_change_required) until they have set their own here, which may not be the one they were given " +
 			"(password_unchanged). For people only: an agent holds API tokens and no password (agents_use_api_tokens).",
-		Kind: tool.Write, Gate: self, SetsOwnPassword: true,
+		Kind: tool.Write, Gate: humanOnly(self), SetsOwnPassword: true,
 		HTTP:     tool.Route{Method: "POST", Pattern: "/v1/me/password"},
 		SecretIn: []string{"password"},
 		Resolve:  noTarget[SetPasswordIn]("credential"),
