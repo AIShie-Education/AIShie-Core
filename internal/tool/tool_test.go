@@ -227,6 +227,7 @@ func TestDefineRefusesMalformedTools(t *testing.T) {
 				return domain.Denied, nil
 			}
 		},
+		"unknown caller kind": func(s *tool.Spec[in, out]) { s.Gate.CallerKind = "robot" },
 	}
 	for name, breakIt := range cases {
 		t.Run(name, func(t *testing.T) {

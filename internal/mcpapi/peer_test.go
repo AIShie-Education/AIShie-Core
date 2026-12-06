@@ -30,12 +30,12 @@ func TestAnAgentWritesNoPeerEvaluationOverMCP(t *testing.T) {
 		}
 	}
 	var set tools.IDOut
-	must("group_set_create", m{"course_id": c.Course, "name": "Pairs", "idempotency_key": "set"}, &set)
+	must("group_manage", m{"action": "create_set", "course_id": c.Course, "name": "Pairs", "idempotency_key": "set"}, &set)
 	var groups tools.GroupCreateOut
-	must("group_create", m{"course_id": c.Course, "set_id": set.ID, "groups": []m{{"name": "Pair 1"}}, "idempotency_key": "groups"}, &groups)
-	must("group_set_members", m{"course_id": c.Course, "set_id": set.ID, "placements": []m{{"student_member_id": s0, "group_id": groups.GroupIDs[0]},
+	must("group_manage", m{"action": "create_group", "course_id": c.Course, "set_id": set.ID, "groups": []m{{"name": "Pair 1"}}, "idempotency_key": "groups"}, &groups)
+	must("group_manage", m{"action": "set_members", "course_id": c.Course, "set_id": set.ID, "placements": []m{{"student_member_id": s0, "group_id": groups.GroupIDs[0]},
 		{"student_member_id": s1, "group_id": groups.GroupIDs[0]}}, "idempotency_key": "place"}, nil)
-	must("assignment_update", m{"course_id": c.Course, "assignment_id": c.HW4, "group_set_id": set.ID, "idempotency_key": "hw4"}, nil)
+	must("assignment_write", m{"action": "update", "course_id": c.Course, "assignment_id": c.HW4, "group_set_id": set.ID, "idempotency_key": "hw4"}, nil)
 	var form tools.PeerFormView
 	must("peer_form_set", m{"course_id": c.Course, "assignment_id": c.HW4, "kind": "share", "self_evaluation": true, "opens": "at",
 		"opens_at": time.Now().Add(-time.Minute), "closes_at": time.Now().Add(time.Hour), "weight": 40, "idempotency_key": "form"}, &form)
@@ -66,7 +66,7 @@ func TestAnAgentWritesNoPeerEvaluationOverMCP(t *testing.T) {
 	}
 
 	var results tools.PeerResultsOut
-	must("peer_review_results", m{"course_id": c.Course, "assignment_id": c.HW4}, &results)
+	must("peer_read", m{"view": "results", "course_id": c.Course, "assignment_id": c.HW4}, &results)
 	if len(results.Groups) != 1 || len(results.Groups[0].Sheets) != 2 || len(results.Groups[0].Flags) != 0 {
 		t.Fatalf("the results: %+v", results.Groups)
 	}

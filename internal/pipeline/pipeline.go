@@ -118,6 +118,9 @@ func (p *Pipeline) payload(t tool.Tool, raw []byte) (canonical []byte, hash stri
 // SetClock replaces the clock, for tests of expiry.
 func (p *Pipeline) SetClock(now func() time.Time) { p.now = now }
 
+// Pool returns the database pool behind this pipeline.
+func (p *Pipeline) Pool() *pgxpool.Pool { return p.pool }
+
 func (p *Pipeline) Registry() *tool.Registry { return p.reg }
 
 // Caller is who is making the call, as established by authentication.

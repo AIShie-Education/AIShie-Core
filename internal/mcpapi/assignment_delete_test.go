@@ -21,29 +21,29 @@ func TestAnAgentDeletesOnlyAnAssignmentNobodyStartedOnOverMCP(t *testing.T) {
 	s := f.connect(t, f.token(t, bot))
 
 	// HW3 has Yuki's work: refused.
-	env, _ := call(t, s, "assignment_delete_preview", m{"course_id": c.Course, "assignment_id": c.HW3})
+	env, _ := call(t, s, "assignment_read", m{"view": "delete_preview", "course_id": c.Course, "assignment_id": c.HW3})
 	var preview tools.AssignmentDeletePreviewOut
 	if env.Status != "executed" || undecodable(env.Result, &preview) || preview.Refusal == nil || *preview.Refusal != "people_only" {
 		t.Fatalf("the preview of HW3: %+v %s", env, env.Result)
 	}
-	env, res := call(t, s, "assignment_delete", m{"course_id": c.Course, "assignment_id": c.HW3, "confirm": preview.Counts,
+	env, res := call(t, s, "assignment_write", m{"action": "delete", "course_id": c.Course, "assignment_id": c.HW3, "confirm": preview.Counts,
 		"idempotency_key": "hw3"})
 	if env.Status != "failed" || env.Error == nil || env.Error.Details["reason"] != "people_only" || env.ActionID == nil || !res.IsError {
 		t.Fatalf("the agent deleting HW3: %+v", env)
 	}
 
 	// HW4, which nobody has started on: deleted.
-	env, _ = call(t, s, "assignment_delete_preview", m{"course_id": c.Course, "assignment_id": c.HW4})
+	env, _ = call(t, s, "assignment_read", m{"view": "delete_preview", "course_id": c.Course, "assignment_id": c.HW4})
 	if env.Status != "executed" || undecodable(env.Result, &preview) || preview.Refusal != nil {
 		t.Fatalf("the preview of HW4: %+v %s", env, env.Result)
 	}
-	env, _ = call(t, s, "assignment_delete", m{"course_id": c.Course, "assignment_id": c.HW4, "confirm": preview.Counts,
+	env, _ = call(t, s, "assignment_write", m{"action": "delete", "course_id": c.Course, "assignment_id": c.HW4, "confirm": preview.Counts,
 		"idempotency_key": "hw4"})
 	var out tools.AssignmentDeleteOut
 	if env.Status != "executed" || undecodable(env.Result, &out) || !out.Deleted || out.Title != "HW4" {
 		t.Fatalf("the agent deleting HW4: %+v %s", env, env.Result)
 	}
-	env, _ = call(t, s, "assignment_get", m{"course_id": c.Course, "assignment_id": c.HW4})
+	env, _ = call(t, s, "assignment_read", m{"view": "get", "course_id": c.Course, "assignment_id": c.HW4})
 	if env.Error == nil || env.Error.Code != "not_found" || env.Error.Details["reason"] != "deleted" {
 		t.Fatalf("HW4 afterwards: %+v", env)
 	}

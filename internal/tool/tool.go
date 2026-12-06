@@ -114,6 +114,12 @@ type Gate struct {
 	// it: a person answering in a conversation is told that conversations are
 	// with agents.
 	Refusal RefusalFunc
+	// CallerKind, if non-empty ("human" or "agent"), declares a hard
+	// unconditional actor-kind precondition enforced by the tool (such as
+	// people_only, not_an_agent, agents_use_api_tokens, or
+	// conversations_are_with_agents). Used by adapters to exclude tools
+	// a credential's actor kind can never invoke.
+	CallerKind string
 }
 
 // OwnAgentsFunc says what caller, from seat, may do about target because it
@@ -508,6 +514,9 @@ func Define[In, Out any](s Spec[In, Out]) Tool {
 	}
 	if s.Gate.Refusal != nil && !s.Gate.CourseScoped() {
 		fail("Gate.Refusal goes with Gate.Perms")
+	}
+	if s.Gate.CallerKind != "" && s.Gate.CallerKind != "human" && s.Gate.CallerKind != "agent" {
+		fail("unknown Gate.CallerKind %q", s.Gate.CallerKind)
 	}
 	for _, p := range s.OwnerJudgedBy {
 		if !p.Valid() {

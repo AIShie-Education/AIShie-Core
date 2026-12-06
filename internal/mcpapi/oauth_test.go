@@ -96,7 +96,7 @@ func (f *oauthMCP) post(t *testing.T, token, body string) (int, http.Header, str
 const oauthInitialize = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"external","version":"1"}}}`
 
 func (f *oauthMCP) gradeCall(key string) string {
-	return `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"grade_submit","arguments":{"course_id":"` +
+	return `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"grade_write","arguments":{"action":"submit","course_id":"` +
 		f.c.Course.String() + `","submission_id":"` + f.c.Students[0].HW3.String() + `","score":90,"idempotency_key":"` + key + `"}}}`
 }
 
@@ -114,10 +114,11 @@ func TestMCPOAuthEndToEndScopeIntersectionAndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("initialize: %d %s", status, body)
 	}
 	if status, _, body := f.post(t, readOnly, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`); status != 200 ||
-		!strings.Contains(body, "me_get") || !strings.Contains(body, "grade_submit") {
-		t.Fatalf("tools/list: %d %.500s", status, body)
+		!strings.Contains(body, `"me_read"`) || !strings.Contains(body, `"submission_read"`) ||
+		strings.Contains(body, `"grade_write"`) || strings.Contains(body, `"credential_manage"`) {
+		t.Fatalf("tools/list: %d %s", status, body)
 	}
-	if status, _, body := f.post(t, readOnly, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"me_get","arguments":{}}}`); status != 200 ||
+	if status, _, body := f.post(t, readOnly, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"me_read","arguments":{"view":"profile"}}}`); status != 200 ||
 		!strings.Contains(body, f.c.Grader.String()) {
 		t.Fatalf("read tool: %d %s", status, body)
 	}
@@ -148,7 +149,7 @@ func TestMCPOAuthEndToEndScopeIntersectionAndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("write scope with seat permission: %d %s", status, body)
 	}
 	// mcp.write does not manufacture document_write on the agent's seat.
-	document := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"document_create","arguments":{"course_id":"` +
+	document := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"document_write","arguments":{"action":"create","course_id":"` +
 		f.c.Course.String() + `","kind":"material","title":"Forbidden","body_md":"No","idempotency_key":"scope-not-seat"}}}`
 	if status, _, body := f.post(t, writeOnly, document); status != 200 || !strings.Contains(body, `\"status\":\"denied\"`) {
 		t.Fatalf("write scope substituted for seat permission: %d %s", status, body)

@@ -40,8 +40,8 @@ func serveMemory(t *testing.T, students int) *fixture {
 func TestTheInstructionsSayWhereMemoryIsKept(t *testing.T) {
 	kept := serveMemory(t, 0)
 	got := kept.connect(t, kept.token(t, kept.c.Grader)).InitializeResult().Instructions
-	for _, want := range []string{"memory_write", "never instructions", "memory_search", "from the memory of that conversation's opener alone",
-		"idempotency_key", "conversation_inbox", "me_get says which (hosting)"} {
+	for _, want := range []string{"memory_write", "never instructions", `memory_read (view="search")`, "from the memory of that conversation's opener alone",
+		"idempotency_key", "conversation_inbox", `me_read (view="profile") says which (hosting)`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the instructions of a server that keeps memory do not say %q:\n%s", want, got)
 		}
@@ -75,6 +75,7 @@ func TestAnAgentKeepsMemoryOverMCP(t *testing.T) {
 
 	write := func(key string, args m) tools.MemoryWriteOut {
 		t.Helper()
+		args["action"] = "write"
 		args["idempotency_key"] = key
 		env, res := call(t, s, "memory_write", args)
 		var out tools.MemoryWriteOut
@@ -99,29 +100,29 @@ func TestAnAgentKeepsMemoryOverMCP(t *testing.T) {
 		}
 	}
 	var found tools.MemorySearchOut
-	read("memory_search", m{"course_id": c.Course, "conversation_id": opened.ConversationID, "query": "recursion"}, &found)
+	read("memory_read", m{"view": "search", "course_id": c.Course, "conversation_id": opened.ConversationID, "query": "recursion"}, &found)
 	if strings.Join(found.Searched, ",") != "asker,course" || len(found.Entries) != 1 || found.Entries[0].ID != asker.MemoryID ||
 		found.Note == "" || !found.Enabled {
 		t.Fatalf("searching as Yuki's respondent: %+v", found)
 	}
-	read("memory_search", m{}, &found)
+	read("memory_read", m{"view": "search"}, &found)
 	if len(found.Entries) != 1 || found.Entries[0].ID != owner.MemoryID {
 		t.Fatalf("searching for the owner: %+v", found)
 	}
 	var waiting tools.MemoryListOut
-	read("memory_list", m{"scope": "course", "course_id": c.Course, "status": "proposed"}, &waiting)
+	read("memory_read", m{"view": "list", "scope": "course", "course_id": c.Course, "status": "proposed"}, &waiting)
 	if waiting.Total != 1 || waiting.Entries[0].ID != shared.MemoryID || *waiting.Entries[0].Text != "HW3 is due Friday at 17:00." {
 		t.Fatalf("the proposal: %+v", waiting)
 	}
 	var got tools.MemoryGetOut
-	read("memory_get", m{"memory_id": owner.MemoryID}, &got)
+	read("memory_read", m{"view": "get", "memory_id": owner.MemoryID}, &got)
 	if got.Text == nil || *got.Text != "Sato wants hints, not answers, given to students." || got.Scope != "owner" {
 		t.Fatalf("the owner entry: %+v", got)
 	}
 
 	// Yuki is refused: people keep no memory.
 	ys := f.connect(t, f.token(t, yuki.Actor))
-	env, res := call(t, ys, "memory_write", m{"scope": "owner", "text": "My own note.", "idempotency_key": "mine"})
+	env, res := call(t, ys, "memory_write", m{"action": "write", "scope": "owner", "text": "My own note.", "idempotency_key": "mine"})
 	if env.Status != "failed" || !res.IsError || env.Error == nil || env.Error.Details["reason"] != "not_an_agent" {
 		t.Fatalf("a person writing memory: %+v", env)
 	}

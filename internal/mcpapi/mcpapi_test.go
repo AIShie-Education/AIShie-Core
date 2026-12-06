@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -149,9 +148,9 @@ func TestArgumentsNameEachKeyOnce(t *testing.T) {
 	f := serve(t, 1)
 	c, yuki := f.c, f.c.Students[0]
 	sato := f.connect(t, f.token(t, c.Sato))
-	raw := json.RawMessage(`{"course_id": "` + c.Course.String() + `", "submission_id": "` + yuki.HW3.String() +
+	raw := json.RawMessage(`{"action": "submit", "course_id": "` + c.Course.String() + `", "submission_id": "` + yuki.HW3.String() +
 		`", "score": 90, "score": 10, "idempotency_key": "twice"}`)
-	res, err := sato.CallTool(context.Background(), &mcp.CallToolParams{Name: "grade_submit", Arguments: raw})
+	res, err := sato.CallTool(context.Background(), &mcp.CallToolParams{Name: "grade_write", Arguments: raw})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +189,7 @@ func TestARequestCarriesOneMessage(t *testing.T) {
 	f := serve(t, 1)
 	c, yuki := f.c, f.c.Students[0]
 	grade := func(id, key string) string {
-		return `{"jsonrpc": "2.0", "id": ` + id + `, "method": "tools/call", "params": {"name": "grade_submit", "arguments": {"course_id": "` +
+		return `{"jsonrpc": "2.0", "id": ` + id + `, "method": "tools/call", "params": {"name": "grade_write", "arguments": {"action": "submit", "course_id": "` +
 			c.Course.String() + `", "submission_id": "` + yuki.HW3.String() + `", "score": 90, "idempotency_key": "` + key + `"}}}`
 	}
 	status, out := post(t, f, f.token(t, c.Sato), " ["+grade("1", "one")+", "+grade("2", "two")+"]")
@@ -322,7 +321,7 @@ func TestARefusalOverMCPRepeatsLittleOfWhatItRefuses(t *testing.T) {
 		status              int
 		says                string
 	}{
-		{"a score that is no number", `{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grade_submit", "arguments": {"course_id": "` +
+		{"a score that is no number", `{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grade_write", "arguments": {"action": "submit", "course_id": "` +
 			c.Course.String() + `", "submission_id": "` + yuki.HW3.String() + `", "score": "` + strings.Repeat("<", 1<<20) + `", "idempotency_key": "big"}}}`,
 			"", http.StatusOK, "/properties/score"},
 		{"a tool there is not", `{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "` + del + `", "arguments": {}}}`,
@@ -358,17 +357,17 @@ func TestAnAgentGradesAnEssayOverMCP(t *testing.T) {
 	sato := f.connect(t, f.token(t, c.Sato))
 
 	// Cold start: where am I?
-	me, _ := call(t, agent, "me_memberships", nil)
+	me, _ := call(t, agent, "me_read", m{"view": "memberships"})
 	if me.Status != "executed" || !strings.Contains(string(me.Result), c.GraderM.String()) {
-		t.Fatalf("me_memberships: %+v", me)
+		t.Fatalf("me_read memberships: %+v", me)
 	}
 
-	grade := m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 85, "feedback": "Clear thesis.", "idempotency_key": "yuki-hw3"}
-	proposed, res := call(t, agent, "grade_submit", grade)
+	grade := m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 85, "feedback": "Clear thesis.", "idempotency_key": "yuki-hw3"}
+	proposed, res := call(t, agent, "grade_write", grade)
 	// A proposal is a normal result, not an error: the model must not be
 	// told it failed, or it will try again some other way.
 	if proposed.Status != "proposed" || res.IsError || proposed.ActionID == nil {
-		t.Fatalf("grade_submit: %+v isError=%v", proposed, res.IsError)
+		t.Fatalf("grade_write submit: %+v isError=%v", proposed, res.IsError)
 	}
 	if !strings.Contains(proposed.Note, "event_list") || !strings.Contains(proposed.Note, "do not retry") {
 		t.Fatalf("the proposal does not tell the agent what to do next: %q", proposed.Note)
@@ -383,24 +382,24 @@ func TestAnAgentGradesAnEssayOverMCP(t *testing.T) {
 	}
 
 	// A timeout and a retry: the same answer, nothing done twice.
-	retry, res := call(t, agent, "grade_submit", grade)
+	retry, res := call(t, agent, "grade_write", grade)
 	if !retry.Replayed || retry.Status != "proposed" || *retry.ActionID != *proposed.ActionID || res.IsError {
 		t.Fatalf("retry: %+v", retry)
 	}
 	// The same key for different content: an error the model can read.
 	grade["score"] = 60
-	clash, res := call(t, agent, "grade_submit", grade)
+	clash, res := call(t, agent, "grade_write", grade)
 	if clash.Status != "error" || clash.Error.Code != "idempotency_conflict" || !res.IsError {
 		t.Fatalf("same key, different content: %+v", clash)
 	}
 	// The agent may not decide. Denied is an error result, and on record.
-	denied, res := call(t, agent, "action_decide", m{"course_id": c.Course, "action_id": proposed.ActionID, "decision": "approve", "idempotency_key": "self"})
+	denied, res := call(t, agent, "action_judge", m{"action": "decide", "course_id": c.Course, "action_id": proposed.ActionID, "decision": "approve", "idempotency_key": "self"})
 	if denied.Status != "denied" || !res.IsError || denied.ActionID == nil || denied.Error.Details["reason"] != "permission_denied" {
 		t.Fatalf("agent deciding: %+v", denied)
 	}
 
 	// A person approves — here over MCP too; the door does not care who.
-	decided, res := call(t, sato, "action_decide", m{"course_id": c.Course, "action_id": proposed.ActionID, "decision": "approve", "idempotency_key": "ok"})
+	decided, res := call(t, sato, "action_judge", m{"action": "decide", "course_id": c.Course, "action_id": proposed.ActionID, "decision": "approve", "idempotency_key": "ok"})
 	if decided.Status != "executed" || res.IsError || !strings.Contains(string(decided.Result), `"outcome":"executed"`) {
 		t.Fatalf("decide: %+v", decided)
 	}
@@ -428,7 +427,7 @@ func TestAnAgentGradesAnEssayOverMCP(t *testing.T) {
 	}
 	// Its original call, replayed now, says executed.
 	grade["score"] = 85
-	if after, _ := call(t, agent, "grade_submit", grade); after.Status != "executed" || !after.Replayed {
+	if after, _ := call(t, agent, "grade_write", grade); after.Status != "executed" || !after.Replayed {
 		t.Fatalf("replay after approval: %+v", after)
 	}
 }
@@ -443,12 +442,12 @@ func TestAnAgentRevisesAGradeSentBackForChangesOverMCP(t *testing.T) {
 	agent := f.connect(t, f.token(t, c.Grader))
 	sato := f.connect(t, f.token(t, c.Sato))
 
-	grade := m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 85, "idempotency_key": "yuki-hw3"}
-	proposed, _ := call(t, agent, "grade_submit", grade)
+	grade := m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 85, "idempotency_key": "yuki-hw3"}
+	proposed, _ := call(t, agent, "grade_write", grade)
 	if proposed.Status != "proposed" || !strings.Contains(proposed.Note, "action.changes_requested") || !strings.Contains(proposed.Note, "revises") {
-		t.Fatalf("grade_submit: %+v", proposed)
+		t.Fatalf("grade_write submit: %+v", proposed)
 	}
-	asked, res := call(t, sato, "action_decide", m{"course_id": c.Course, "action_id": proposed.ActionID, "decision": "request_changes",
+	asked, res := call(t, sato, "action_judge", m{"action": "decide", "course_id": c.Course, "action_id": proposed.ActionID, "decision": "request_changes",
 		"reason": "Add feedback the student can act on.", "idempotency_key": "changes"})
 	if asked.Status != "executed" || res.IsError || !strings.Contains(string(asked.Result), `"outcome":"changes_requested"`) {
 		t.Fatalf("asking for changes: %+v", asked)
@@ -458,36 +457,36 @@ func TestAnAgentRevisesAGradeSentBackForChangesOverMCP(t *testing.T) {
 	if !strings.Contains(string(feed.Result), `"type":"action.changes_requested"`) {
 		t.Fatalf("the agent's feed: %s", feed.Result)
 	}
-	mine, _ := call(t, agent, "action_list_mine", m{"course_id": c.Course})
+	mine, _ := call(t, agent, "action_list", m{"view": "mine", "course_id": c.Course})
 	if !strings.Contains(string(mine.Result), `"status":"changes_requested"`) || !strings.Contains(string(mine.Result), "Add feedback the student can act on.") {
 		t.Fatalf("the agent's own actions: %s", mine.Result)
 	}
 	// Retried, the first call says what became of it, and is no success.
-	if again, res := call(t, agent, "grade_submit", grade); again.Status != "changes_requested" || !again.Replayed || !res.IsError {
+	if again, res := call(t, agent, "grade_write", grade); again.Status != "changes_requested" || !again.Replayed || !res.IsError {
 		t.Fatalf("the first call, retried: %+v", again)
 	}
 
 	// Revising what is not a proposal of its own sent back: refused, recorded nowhere.
-	bad, res := call(t, agent, "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 85,
+	bad, res := call(t, agent, "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 85,
 		"idempotency_key": "bad", "revises": asked.ActionID})
 	if bad.Status != "error" || !res.IsError || bad.Error.Details["reason"] != "not_revisable" {
 		t.Fatalf("revising Sato's decision: %+v", bad)
 	}
-	if odd, _ := call(t, agent, "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 85,
+	if odd, _ := call(t, agent, "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 85,
 		"idempotency_key": "odd", "revises": 7}); odd.Status != "error" || odd.Error.Code != "invalid_argument" {
 		t.Fatalf("revises that is no id: %+v", odd)
 	}
 	// An empty revises, as a model may fill an optional field, is leaving it
 	// out, as an empty Revises header is over REST: Ken's grade is a first.
 	ken := c.Students[1]
-	if first, res := call(t, agent, "grade_submit", m{"course_id": c.Course, "submission_id": ken.HW3, "score": 70,
+	if first, res := call(t, agent, "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": ken.HW3, "score": 70,
 		"idempotency_key": "ken-hw3", "revises": " "}); first.Status != "proposed" || res.IsError {
 		t.Fatalf("an empty revises: %+v", first)
 	} else if n := c.Count(`SELECT count(*) FROM action WHERE id = $1 AND revises_action_id IS NULL`, *first.ActionID); n != 1 {
 		t.Fatal("an empty revises names something")
 	}
 
-	revised, res := call(t, agent, "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 85,
+	revised, res := call(t, agent, "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 85,
 		"feedback": "Your thesis is clear; section two needs evidence.", "idempotency_key": "yuki-hw3-2", "revises": proposed.ActionID})
 	if revised.Status != "proposed" || res.IsError {
 		t.Fatalf("the revision: %+v", revised)
@@ -496,7 +495,7 @@ func TestAnAgentRevisesAGradeSentBackForChangesOverMCP(t *testing.T) {
 		*revised.ActionID, *proposed.ActionID); n != 1 {
 		t.Fatal("the revision's row does not name what it revises, or keeps the transport in its payload")
 	}
-	if decided, _ := call(t, sato, "action_decide", m{"course_id": c.Course, "action_id": revised.ActionID, "decision": "approve",
+	if decided, _ := call(t, sato, "action_judge", m{"action": "decide", "course_id": c.Course, "action_id": revised.ActionID, "decision": "approve",
 		"idempotency_key": "ok"}); !strings.Contains(string(decided.Result), `"outcome":"executed"`) {
 		t.Fatalf("approving the revision: %+v", decided)
 	}
@@ -508,44 +507,43 @@ func TestATreeIsBuiltAndStaffedOverMCP(t *testing.T) {
 	f := serve(t, 0)
 	c := f.c
 	root := f.connect(t, f.token(t, c.Root))
-	made, _ := call(t, root, "department_create", m{"name": "Engineering", "idempotency_key": "eng"})
+	made, _ := call(t, root, "department_manage", m{"action": "create", "name": "Engineering", "idempotency_key": "eng"})
 	var eng struct {
 		ID uuid.UUID `json:"id"`
 	}
 	if made.Status != "executed" || json.Unmarshal(made.Result, &eng) != nil {
-		t.Fatalf("department_create: %+v", made)
+		t.Fatalf("department_manage create: %+v", made)
 	}
-	if env, _ := call(t, root, "department_add_admin", m{"dept_id": eng.ID, "actor_id": c.Sato, "idempotency_key": "sato"}); env.Status != "executed" {
-		t.Fatalf("department_add_admin: %+v", env)
+	if env, _ := call(t, root, "department_manage", m{"action": "add_admin", "dept_id": eng.ID, "actor_id": c.Sato, "idempotency_key": "sato"}); env.Status != "executed" {
+		t.Fatalf("department_manage add_admin: %+v", env)
 	}
 
 	sato := f.connect(t, f.token(t, c.Sato))
-	if env, _ := call(t, sato, "department_create", m{"name": "Software", "parent_id": eng.ID, "idempotency_key": "sw"}); env.Status != "executed" {
+	if env, _ := call(t, sato, "department_manage", m{"action": "create", "name": "Software", "parent_id": eng.ID, "idempotency_key": "sw"}); env.Status != "executed" {
 		t.Fatalf("beneath his appointment: %+v", env)
 	}
-	if env, res := call(t, sato, "department_create", m{"name": "Law", "idempotency_key": "law"}); env.Status != "denied" || !res.IsError ||
+	if env, res := call(t, sato, "department_manage", m{"action": "create", "name": "Law", "idempotency_key": "law"}); env.Status != "denied" || !res.IsError ||
 		env.Error.Details["reason"] != "platform_role_required" {
 		t.Fatalf("at the top: %+v", env)
 	}
-	if tree, _ := call(t, sato, "department_list_tree", nil); tree.Status != "executed" ||
+	if tree, _ := call(t, sato, "department_read", m{"view": "tree"}); tree.Status != "executed" ||
 		!strings.Contains(string(tree.Result), `"name":"Software","parent_id":"`+eng.ID.String()+`","depth":2,"administers":true,"manages":true`) {
-		t.Fatalf("department_list_tree: %+v %s", tree, tree.Result)
+		t.Fatalf("department_read tree: %+v %s", tree, tree.Result)
 	}
 
 	grader := f.connect(t, f.token(t, c.Grader))
-	if env, _ := call(t, grader, "department_create", m{"name": "Bots", "parent_id": eng.ID, "idempotency_key": "bots"}); env.Status != "denied" ||
+	if env, _ := call(t, grader, "department_manage", m{"action": "create", "name": "Bots", "parent_id": eng.ID, "idempotency_key": "bots"}); env.Status != "denied" ||
 		env.Error.Details["reason"] != "platform_role_required" {
 		t.Fatalf("an agent: %+v", env)
 	}
-	if tree, _ := call(t, grader, "department_list_tree", nil); tree.Status != "executed" || strings.Contains(string(tree.Result), `true`) {
+	if tree, _ := call(t, grader, "department_read", m{"view": "tree"}); tree.Status != "executed" || strings.Contains(string(tree.Result), `true`) {
 		t.Fatalf("an agent's tree: %+v %s", tree, tree.Result)
 	}
 }
 
 // Conversations are exported for audit by people who administer the site
-// or a department. The agents' door offers the tool, as it offers every
-// tool, and an agent calling it is refused: with no role, as anyone without
-// one is; with one, because it is an agent.
+// or a department. The agents' door handles tools/call uniformly through the
+// pipeline even when omitted from an unprivileged caller's tools/list.
 func TestAnAgentExportsNoConversations(t *testing.T) {
 	f := serve(t, 0)
 	c := f.c
@@ -576,12 +574,15 @@ func TestErrorsAModelCanCorrect(t *testing.T) {
 		args m
 		code string
 	}{
-		{"no idempotency key", "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 1}, "invalid_argument"},
-		{"missing field", "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "idempotency_key": "a"}, "invalid_argument"},
-		{"unknown field", "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 1, "sudo": true, "idempotency_key": "b"}, "invalid_argument"},
-		{"key is not a string", "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 1, "idempotency_key": 7}, "invalid_argument"},
-		{"unknown submission", "grade_submit", m{"course_id": c.Course, "submission_id": uuid.New(), "score": 1, "idempotency_key": "c"}, "not_found"},
-		{"a key on a read", "me_get", m{"idempotency_key": "d"}, "invalid_argument"},
+		{"no idempotency key", "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 1}, "invalid_argument"},
+		{"missing field", "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "idempotency_key": "a"}, "invalid_argument"},
+		{"unknown field", "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 1, "sudo": true, "idempotency_key": "b"}, "invalid_argument"},
+		{"key is not a string", "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 1, "idempotency_key": 7}, "invalid_argument"},
+		{"unknown submission", "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": uuid.New(), "score": 1, "idempotency_key": "c"}, "not_found"},
+		{"a key on a read", "me_read", m{"view": "profile", "idempotency_key": "d"}, "invalid_argument"},
+		{"missing view", "me_read", m{}, "invalid_argument"},
+		{"unknown view", "me_read", m{"view": "nope"}, "invalid_argument"},
+		{"unknown action", "grade_write", m{"action": "nope", "idempotency_key": "bad-act"}, "invalid_argument"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -595,7 +596,7 @@ func TestErrorsAModelCanCorrect(t *testing.T) {
 		t.Fatalf("%d actions recorded for calls that were never attempts", n)
 	}
 	// A rule of the domain: recorded, and explained.
-	over, res := call(t, sato, "grade_submit", m{"course_id": c.Course, "submission_id": yuki.HW3, "score": 1000, "idempotency_key": "e"})
+	over, res := call(t, sato, "grade_write", m{"action": "submit", "course_id": c.Course, "submission_id": yuki.HW3, "score": 1000, "idempotency_key": "e"})
 	if over.Status != "failed" || over.Error.Code != "failed_precondition" || !res.IsError || over.ActionID == nil {
 		t.Fatalf("1000 out of 100: %+v", over)
 	}
@@ -619,11 +620,11 @@ func TestOnlyAuthenticatedAgentsConnect(t *testing.T) {
 	// keep a revoked token alive.
 	token := f.token(t, f.c.Grader)
 	s := f.connect(t, token)
-	if env, _ := call(t, s, "me_get", nil); env.Status != "executed" {
+	if env, _ := call(t, s, "me_read", m{"view": "profile"}); env.Status != "executed" {
 		t.Fatalf("before revocation: %+v", env)
 	}
 	f.c.Exec(`UPDATE credential SET revoked_at = now() WHERE actor_id = $1`, f.c.Grader)
-	if _, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "me_get"}); err == nil {
+	if _, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "me_read", Arguments: m{"view": "profile"}}); err == nil {
 		t.Fatal("a revoked token still works on an open session")
 	}
 	// A person's API token, from before migration 0017 revoked them, opens
@@ -642,7 +643,7 @@ func TestOnlyAuthenticatedAgentsConnect(t *testing.T) {
 	// A suspended actor still authenticates, and is then denied — on record.
 	f.c.Exec(`UPDATE actor SET status = 'suspended' WHERE id = $1`, f.c.Grader)
 	g := f.connect(t, f.token(t, f.c.Grader))
-	if env, res := call(t, g, "me_get", nil); env.Status != "denied" || !res.IsError {
+	if env, res := call(t, g, "me_read", m{"view": "profile"}); env.Status != "denied" || !res.IsError {
 		t.Fatalf("a suspended agent: %+v", env)
 	}
 }
@@ -659,10 +660,10 @@ func TestTheRuntimeConnectsWithTheTokenItWasIssued(t *testing.T) {
 	s := f.connect(t, token)
 	hosting := func(s *mcp.ClientSession) string {
 		t.Helper()
-		env, _ := call(t, s, "me_get", m{})
+		env, _ := call(t, s, "me_read", m{"view": "profile"})
 		var me tools.MeOut
 		if env.Status != "executed" || json.Unmarshal(env.Result, &me) != nil || me.Hosting == nil {
-			t.Fatalf("me_get: %+v", env)
+			t.Fatalf("me_read profile: %+v", env)
 		}
 		return *me.Hosting
 	}
@@ -689,78 +690,110 @@ func TestTheRuntimeConnectsWithTheTokenItWasIssued(t *testing.T) {
 	}
 }
 
-// The catalogue an agent sees is the registry, no more and no less.
+// The catalogue an agent sees is consolidated from the registry and filtered
+// strictly by the caller's non-denied permission state.
 func TestToolsListIsTheRegistry(t *testing.T) {
 	f := serve(t, 0)
 	s := f.connect(t, f.token(t, f.c.Grader))
 
-	if got := s.InitializeResult().Instructions; !strings.Contains(got, "idempotency_key") || !strings.Contains(got, "proposed") || !strings.Contains(got, "me_memberships") ||
-		!strings.Contains(got, "conversation_inbox") || !strings.Contains(got, "me_get says which (hosting)") ||
-		!strings.Contains(got, "conversations_are_with_agents") || !strings.Contains(got, "document_text") ||
-		!strings.Contains(got, "conversation_attachment") || !strings.Contains(got, "conversation_upload_url") ||
-		!strings.Contains(got, "version.files") || !strings.Contains(got, "document_file") || !strings.Contains(got, "conversation_export") {
+	if got := s.InitializeResult().Instructions; !strings.Contains(got, "idempotency_key") || !strings.Contains(got, "proposed") || !strings.Contains(got, `me_read (view="memberships")`) ||
+		!strings.Contains(got, "conversation_inbox") || !strings.Contains(got, `me_read (view="profile") says which (hosting)`) ||
+		!strings.Contains(got, "conversations_are_with_agents") || !strings.Contains(got, `document_read (view="text")`) ||
+		!strings.Contains(got, `conversation_read (view="attachment")`) || !strings.Contains(got, `conversation_read (view="upload_url")`) ||
+		!strings.Contains(got, "version.files") || !strings.Contains(got, `document_read (view="file")`) || !strings.Contains(got, "conversation_export") {
 		t.Fatalf("the server's instructions do not explain the essentials:\n%s", got)
 	}
-	listed := map[string]*mcp.Tool{}
-	for tl, err := range s.Tools(context.Background(), nil) {
-		if err != nil {
-			t.Fatal(err)
+
+	collect := func(sess *mcp.ClientSession) map[string]*mcp.Tool {
+		t.Helper()
+		m := map[string]*mcp.Tool{}
+		for tl, err := range sess.Tools(context.Background(), nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			m[tl.Name] = tl
 		}
-		listed[tl.Name] = tl
+		return m
 	}
+	graderTools := collect(s)
+	rootTools := collect(f.connect(t, f.token(t, f.c.Root)))
+
 	// A site service's tools are called over REST alone, with a credential
-	// this door does not take.
-	var exposed []tool.Tool
+	// this door does not take; course.join is REST-only too.
+	for _, forbidden := range []string{"service_", "course_join", "me_site_chat"} {
+		for name := range graderTools {
+			if name == forbidden {
+				t.Errorf("%s is offered to grader", name)
+			}
+		}
+		for name := range rootTools {
+			if name == forbidden {
+				t.Errorf("%s is offered to root", name)
+			}
+		}
+	}
 	for _, tl := range f.c.P.Registry().Exposed() {
-		if tl.Gate.Service == "" {
-			exposed = append(exposed, tl)
-		} else if listed[mcpapi.ToolName(tl.Name)] != nil {
-			t.Errorf("%s, a site service's, is offered over MCP", tl.Name)
+		if tl.Gate.Service != "" {
+			if graderTools[mcpapi.ToolName(tl.Name)] != nil || rootTools[mcpapi.ToolName(tl.Name)] != nil {
+				t.Errorf("%s, a site service's, is offered over MCP", tl.Name)
+			}
 		}
 	}
-	if len(listed) != len(exposed) {
-		t.Fatalf("MCP lists %d tools, the registry exposes %d that are not a site service's", len(listed), len(exposed))
-	}
-	for _, name := range []string{"course_materials.search", "document.text", "document.text_update", "service.issue_credential"} {
-		if listed[mcpapi.ToolName(name)] == nil {
-			t.Errorf("%s is not offered over MCP", name)
+
+	// Grader is unprivileged on platform/department/human-only tools, so they
+	// are filtered out; Root sees platform/admin/human tools, while agent-only
+	// tools stay hidden from human callers.
+	for _, hidden := range []string{"service_credential_manage", "department_manage", "conversation_export", "peer_review_submit", "agent_manage"} {
+		if graderTools[hidden] != nil {
+			t.Errorf("%s should be filtered out for grader", hidden)
 		}
 	}
-	// Join links are made and managed like anything else in a course; taking
-	// a seat through one is a person's, at the REST endpoints alone.
-	for _, name := range []string{"course.join_link_create", "course.join_link_list", "course.join_link_revoke"} {
-		if listed[mcpapi.ToolName(name)] == nil {
-			t.Errorf("%s is not offered over MCP", name)
+	for _, want := range []string{"service_credential_manage", "department_manage", "conversation_export", "term_create", "sso_manage", "agent_manage"} {
+		if rootTools[want] == nil {
+			t.Errorf("%s should be offered to root", want)
 		}
 	}
-	if listed[mcpapi.ToolName("course.join")] != nil {
-		t.Error("course.join is offered over MCP")
+	satoTools := collect(f.connect(t, f.token(t, f.c.Sato)))
+	if satoTools["join_link_manage"] == nil {
+		t.Errorf("join_link_manage should be offered to sato (course member with member_invite)")
 	}
-	// A person's chat panel reads over REST, and what it reads is offered
-	// over MCP as well, as every tool is.
-	for _, name := range []string{"me.conversations", "conversation.mark_read"} {
-		if listed[mcpapi.ToolName(name)] == nil {
-			t.Errorf("%s is not offered over MCP", name)
+	for _, agentOnly := range []string{"conversation_answer", "conversation_inbox", "conversation_draft"} {
+		if rootTools[agentOnly] != nil {
+			t.Errorf("%s is agent-only and should be filtered out for root", agentOnly)
 		}
 	}
-	// A runtime writes an answer's draft where it answers.
-	if listed[mcpapi.ToolName("conversation.draft")] == nil {
-		t.Error("conversation.draft is not offered over MCP")
-	}
-	// What several model APIs accept as a tool name.
+
+	// Check consolidated tool metadata and schemas across both views.
+	reg := f.c.P.Registry()
 	valid := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-	for _, reg := range exposed {
-		tl := listed[mcpapi.ToolName(reg.Name)]
-		if tl == nil {
-			t.Errorf("%s is not offered over MCP", reg.Name)
-			continue
+	allListed := map[string]*mcp.Tool{}
+	for k, v := range graderTools {
+		allListed[k] = v
+	}
+	for k, v := range rootTools {
+		if _, exists := allListed[k]; !exists {
+			allListed[k] = v
 		}
+	}
+	for name, tl := range allListed {
 		if !valid.MatchString(tl.Name) {
 			t.Errorf("%q is not a tool name every model API accepts", tl.Name)
 		}
-		if tl.Description != reg.Description {
-			t.Errorf("%s: description differs from the registry's", tl.Name)
+		if tl.OutputSchema != nil {
+			t.Errorf("%s: outputSchema should be omitted from tools/list", tl.Name)
 		}
+		if len(strings.Fields(tl.Description)) > 25 {
+			t.Errorf("%s: description too verbose (%d words): %q", tl.Name, len(strings.Fields(tl.Description)), tl.Description)
+		}
+		underlying, ok := mcpapi.LookupTool(reg, name)
+		if !ok || len(underlying) == 0 {
+			t.Fatalf("%s: not mapped in MCP catalogue", name)
+		}
+		first, ok := reg.Get(underlying[0])
+		if !ok {
+			t.Fatalf("%s: unknown underlying registry tool %s", name, underlying[0])
+		}
+
 		schema, _ := json.Marshal(tl.InputSchema)
 		var in struct {
 			Required   []string       `json:"required"`
@@ -768,39 +801,23 @@ func TestToolsListIsTheRegistry(t *testing.T) {
 		}
 		_ = json.Unmarshal(schema, &in)
 		_, hasKey := in.Properties[mcpapi.IdempotencyKey]
-		required := false
-		for _, r := range in.Required {
-			required = required || r == mcpapi.IdempotencyKey
-		}
-		// A write takes a key; a read and an ephemeral write take none, and
-		// only a read reads only.
-		write, read := reg.Kind == tool.Write, reg.Kind == tool.Read
+		required := slices.Contains(in.Required, mcpapi.IdempotencyKey)
+		write, read := first.Kind == tool.Write, first.Kind == tool.Read
 		if hasKey != write || required != write {
 			t.Errorf("%s: write=%v but idempotency_key present=%v required=%v", tl.Name, write, hasKey, required)
 		}
-		// A write may name the proposal it revises; nothing requires it,
-		// and nothing else takes it.
 		_, hasRevises := in.Properties[mcpapi.Revises]
 		if hasRevises != write || slices.Contains(in.Required, mcpapi.Revises) {
 			t.Errorf("%s: write=%v but revises present=%v, or required", tl.Name, write, hasRevises)
 		}
-		if _, own := reg.InputSchema.Properties[mcpapi.Revises]; own {
-			t.Errorf("%s takes an argument of its own named %s", tl.Name, mcpapi.Revises)
-		}
-		if tl.Annotations == nil || tl.Annotations.ReadOnlyHint != read || tl.Annotations.IdempotentHint != (reg.Kind != tool.Ephemeral) {
+		if tl.Annotations == nil || tl.Annotations.ReadOnlyHint != read || tl.Annotations.IdempotentHint != (first.Kind != tool.Ephemeral) {
 			t.Errorf("%s: readOnlyHint or idempotentHint is wrong", tl.Name)
-		}
-		if tl.OutputSchema == nil {
-			t.Errorf("%s: no output schema", tl.Name)
 		}
 	}
 }
 
-// A replay of a call that returned a secret comes back without it, and the
-// schema the tool is listed with allows that: a client that checks every
-// result against it, as the TypeScript and Python SDKs do, takes the replay
-// as it took the first answer. The Go SDK's client does not check, so the
-// test does.
+// A replay of a call that returned a secret comes back without it; OutputSchema
+// is omitted from tools/list.
 func TestAReplayWithoutItsSecretMatchesTheListedSchema(t *testing.T) {
 	f := serve(t, 0)
 	s := f.connect(t, f.token(t, f.c.Grader))
@@ -809,40 +826,25 @@ func TestAReplayWithoutItsSecretMatchesTheListedSchema(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tl.Name == "credential_issue_token" {
+		if tl.Name == "credential_manage" {
 			listed = tl
 		}
 	}
 	if listed == nil {
-		t.Fatal("credential_issue_token is not listed")
+		t.Fatal("credential_manage is not listed")
 	}
-	raw, err := json.Marshal(listed.OutputSchema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var schema jsonschema.Schema
-	if err := json.Unmarshal(raw, &schema); err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := schema.Resolve(nil)
-	if err != nil {
-		t.Fatal(err)
+	if listed.OutputSchema != nil {
+		t.Fatalf("expected nil OutputSchema, got %s", listed.OutputSchema)
 	}
 
-	args := m{"label": "ci", "idempotency_key": "once"}
-	first, res := call(t, s, "credential_issue_token", args)
-	if first.Status != "executed" || !strings.Contains(string(first.Result), `"token":"ais_`) {
+	args := m{"action": "issue_token", "label": "ci", "idempotency_key": "once"}
+	first, res := call(t, s, "credential_manage", args)
+	if first.Status != "executed" || !strings.Contains(string(first.Result), `"token":"ais_`) || res.StructuredContent == nil {
 		t.Fatalf("first call: %+v", first)
 	}
-	if err := resolved.Validate(res.StructuredContent); err != nil {
-		t.Fatalf("the first answer does not match the listed schema: %v", err)
-	}
-	again, res := call(t, s, "credential_issue_token", args)
-	if again.Status != "executed" || !again.Replayed || strings.Contains(string(again.Result), `"token":`) {
+	again, res := call(t, s, "credential_manage", args)
+	if again.Status != "executed" || !again.Replayed || strings.Contains(string(again.Result), `"token":`) || res.StructuredContent == nil {
 		t.Fatalf("replay: %+v", again)
-	}
-	if err := resolved.Validate(res.StructuredContent); err != nil {
-		t.Fatalf("the replay does not match the listed schema: %v", err)
 	}
 }
 

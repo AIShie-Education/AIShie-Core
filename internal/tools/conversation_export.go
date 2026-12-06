@@ -254,7 +254,7 @@ func conversationExport(d Deps) tool.Tool {
 			"conversation.export_file gives another until the files are removed, expires_at. The files hold personal data. " +
 			"Past its limits (max messages, max bytes of text) it is refused, export_too_large, saying how much it would " +
 			"hold: narrow it. Every export is recorded, filters and counts, as an action.",
-		Kind: tool.Write, Gate: administrators,
+		Kind: tool.Write, Gate: humanOnly(administrators),
 		HTTP: tool.Route{Method: "POST", Pattern: "/v1/conversation-exports"},
 		// The URLs are the means to read what the export holds, and are
 		// given to its caller alone, never kept.
@@ -385,7 +385,7 @@ func conversationExportFile(d Deps) tool.Tool {
 		Description: "A file of an export you made (conversation.export), again: its name, type, size and checksum, and a " +
 			"short-lived URL that downloads it. format is jsonl, the conversations, or csv, the messages. Only for whoever " +
 			"made the export, while they administer what it is about, and until its files are removed (export_expired).",
-		Kind: tool.Read, Gate: administrators,
+		Kind: tool.Read, Gate: humanOnly(administrators),
 		HTTP: tool.Route{Method: "GET", Pattern: "/v1/conversation-exports/{export_id}/{format}"},
 		// Any administrator gets as far as the export, which is theirs or
 		// is nothing to them; theirs, it is held to their reach below.

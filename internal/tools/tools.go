@@ -133,6 +133,9 @@ func RegisterAll(reg *tool.Registry, d Deps) {
 
 var one = decimal.NewFromInt(1)
 
+func humanOnly(g tool.Gate) tool.Gate { g.CallerKind = "human"; return g }
+func agentOnly(g tool.Gate) tool.Gate { g.CallerKind = "agent"; return g }
+
 // Page is the paging part of a list tool's input. Lists page by id: ids are
 // UUID v7, so id order is creation order and the last id seen is the cursor.
 type Page struct {
