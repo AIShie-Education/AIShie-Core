@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -208,7 +209,7 @@ type ActionRedaction struct {
 func viewAction(a dbq.Action) ActionView {
 	v := ActionView{
 		ID: a.ID, ActorID: a.ActorID, MemberID: a.MemberID, ActionType: a.ActionType,
-		TargetType: a.TargetType, TargetID: a.TargetID, Payload: a.Payload,
+		TargetType: a.TargetType, TargetID: a.TargetID, Payload: redactUploadTokens(a.Payload),
 		AuthzResult: string(a.AuthzResult), Status: a.Status,
 		DecidedByMemberID: a.DecidedByMemberID, DecidedAt: a.DecidedAt,
 		ReviewState: a.ReviewState, ReviewedByMemberID: a.ReviewedByMemberID, ReviewedAt: a.ReviewedAt,
@@ -218,6 +219,54 @@ func viewAction(a dbq.Action) ActionView {
 		v.Redacted = &ActionRedaction{ByActionID: *a.RedactedByActionID}
 	}
 	return v
+}
+
+// redactUploadTokens masks upload_token fields in stored action payloads so
+// historical action listings do not echo long signed token strings.
+func redactUploadTokens(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || !bytes.Contains(raw, []byte(`"upload_token"`)) {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return raw
+	}
+	if !maskUploadTokenValue(v) {
+		return raw
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func maskUploadTokenValue(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		for k, child := range node {
+			if k == "upload_token" {
+				if s, ok := child.(string); ok && s != "" {
+					node[k] = "[redacted]"
+					changed = true
+				}
+				continue
+			}
+			if maskUploadTokenValue(child) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, child := range node {
+			if maskUploadTokenValue(child) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // redactedAt says, of each action in views that a deletion emptied, when it

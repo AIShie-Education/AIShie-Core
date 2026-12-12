@@ -399,8 +399,9 @@ func documentFiles(ctx context.Context, q dbq.Querier, document uuid.UUID) (map[
 
 type DocumentFileIn struct {
 	tool.InCourse
-	DocumentID uuid.UUID `json:"document_id"`
-	FileID     uuid.UUID `json:"file_id" jsonschema:"a file's id, from a version's files in document.get or document.versions"`
+	DocumentID uuid.UUID  `json:"document_id"`
+	VersionID  *uuid.UUID `json:"version_id,omitempty" jsonschema:"the file's version; the file says which if omitted"`
+	FileID     uuid.UUID  `json:"file_id" jsonschema:"a file's id, from a version's files in document.get or document.versions"`
 }
 
 // DocumentFileOut is a file as FileView shows it, with its version, and a URL
@@ -450,6 +451,9 @@ func documentFile(d Deps) tool.Tool {
 			}
 			if err != nil {
 				return DocumentFileOut{}, err
+			}
+			if in.VersionID != nil && f.VersionID != *in.VersionID {
+				return DocumentFileOut{}, errNoFile
 			}
 			doc, v, err := readableVersion(ctx, rc, in.CourseID, in.DocumentID, &f.VersionID)
 			if apperr.Is(err, apperr.NotFound) {

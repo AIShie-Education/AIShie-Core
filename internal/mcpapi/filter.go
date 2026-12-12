@@ -57,7 +57,7 @@ func filterMiddleware(d Deps, cat *mcpCatalogue) mcp.Middleware {
 				}
 				return nil, errPermissionCheck
 			}
-			tools := filterCatalogue(snap, cat)
+			tools := filterCatalogue(snap, cat, d.Memory)
 			return &mcp.ListToolsResult{Tools: tools}, nil
 		}
 	}
@@ -138,9 +138,12 @@ func loadPermissionSnapshot(ctx context.Context, d Deps, info *sdkauth.TokenInfo
 	return snap, nil
 }
 
-func filterCatalogue(snap permissionSnapshot, cat *mcpCatalogue) []*mcp.Tool {
+func filterCatalogue(snap permissionSnapshot, cat *mcpCatalogue, memoryEnabled bool) []*mcp.Tool {
 	tools := make([]*mcp.Tool, 0, len(cat.ordered))
 	for _, rt := range cat.ordered {
+		if !memoryEnabled && (rt.Name == "memory_read" || rt.Name == "memory_write") {
+			continue
+		}
 		var allowed []resolvedSubOp
 		for _, op := range rt.Ops {
 			if mayExpose(snap, op.Tool) {

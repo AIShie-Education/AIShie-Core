@@ -1,8 +1,11 @@
 package mcpapi
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -12,6 +15,7 @@ import (
 type subOpSpec struct {
 	Key          string
 	RegistryName string
+	Summary      string
 }
 
 type mcpToolSpec struct {
@@ -22,8 +26,10 @@ type mcpToolSpec struct {
 }
 
 type resolvedSubOp struct {
-	Key  string
-	Tool tool.Tool
+	Key     string
+	Summary string
+	Tool    tool.Tool
+	Props   map[string]bool
 }
 
 type resolvedTool struct {
@@ -33,6 +39,7 @@ type resolvedTool struct {
 	Kind          tool.Kind
 	Ops           []resolvedSubOp
 	ByKey         map[string]resolvedSubOp
+	AllProps      map[string]bool
 	Full          *mcp.Tool
 }
 
@@ -88,6 +95,7 @@ func buildMCPCatalogue(reg *tool.Registry) *mcpCatalogue {
 			DispatchField: spec.DispatchField,
 			Ops:           make([]resolvedSubOp, 0, len(spec.Ops)),
 			ByKey:         make(map[string]resolvedSubOp, len(spec.Ops)),
+			AllProps:      make(map[string]bool),
 		}
 		for i, op := range spec.Ops {
 			t, ok := reg.Get(op.RegistryName)
@@ -115,7 +123,11 @@ func buildMCPCatalogue(reg *tool.Registry) *mcpCatalogue {
 					panic(fmt.Sprintf("mcpapi: %q has duplicate key %q", spec.Name, op.Key))
 				}
 			}
-			ro := resolvedSubOp{Key: op.Key, Tool: t}
+			props := extractSchemaProps(t.InputSchema)
+			for p := range props {
+				rt.AllProps[p] = true
+			}
+			ro := resolvedSubOp{Key: op.Key, Summary: op.Summary, Tool: t, Props: props}
 			rt.Ops = append(rt.Ops, ro)
 			if spec.DispatchField != "" {
 				rt.ByKey[op.Key] = ro
@@ -137,16 +149,94 @@ func buildMCPCatalogue(reg *tool.Registry) *mcpCatalogue {
 	return cat
 }
 
+func extractSchemaProps(schema any) map[string]bool {
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return nil
+	}
+	var s struct {
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil
+	}
+	props := make(map[string]bool, len(s.Properties))
+	for k := range s.Properties {
+		props[k] = true
+	}
+	return props
+}
+
+var destructiveOps = map[string]bool{
+	"credential.revoke":         true,
+	"agent.withdraw":            true,
+	"agent.revoke_credential":   true,
+	"oauth_client.rotate":       true,
+	"oauth_client.revoke":       true,
+	"actor.suspend":             true,
+	"actor.revoke_credential":   true,
+	"service.revoke_credential": true,
+	"sso.delete":                true,
+	"department.remove_admin":   true,
+	"course.archive":            true,
+	"course.join_link_revoke":   true,
+	"member.remove":             true,
+	"member.reset_password":     true,
+	"assignment.delete":         true,
+	"group.set_members":         true,
+	"document.archive":          true,
+	"document.purge":            true,
+	"grade.regrade":             true,
+	"grade.override_total":      true,
+	"grade.clear_override":      true,
+	"action.withdraw":           true,
+	"conversation.retract":      true,
+	"memory.forget":             true,
+}
+
+func buildDynamicDescription(rt *resolvedTool, ops []resolvedSubOp) string {
+	if len(ops) == len(rt.Ops) || len(ops) == 0 {
+		return rt.Description
+	}
+	phrases := make([]string, 0, len(ops))
+	for _, op := range ops {
+		if op.Summary != "" {
+			phrases = append(phrases, op.Summary)
+		}
+	}
+	if len(phrases) == 0 {
+		return rt.Description
+	}
+	var joined string
+	switch len(phrases) {
+	case 1:
+		joined = phrases[0]
+	case 2:
+		joined = phrases[0] + " or " + phrases[1]
+	default:
+		joined = strings.Join(phrases[:len(phrases)-1], ", ") + ", or " + phrases[len(phrases)-1]
+	}
+	runes := []rune(joined)
+	runes[0] = unicode.ToUpper(runes[0])
+	return string(runes) + "."
+}
+
 func buildMCPTool(rt *resolvedTool, ops []resolvedSubOp) *mcp.Tool {
+	closed := false
+	destructive := rt.Kind == tool.Write && slices.ContainsFunc(ops, func(op resolvedSubOp) bool {
+		return destructiveOps[op.Tool.Name]
+	})
 	return &mcp.Tool{
 		Name:        rt.Name,
-		Description: rt.Description,
+		Description: buildDynamicDescription(rt, ops),
 		InputSchema: buildInputSchema(rt.Kind, rt.DispatchField, ops),
 		// Omit OutputSchema from tools/list to keep token footprint small.
 		OutputSchema: nil,
 		Annotations: &mcp.ToolAnnotations{
-			ReadOnlyHint:   rt.Kind == tool.Read,
-			IdempotentHint: rt.Kind != tool.Ephemeral,
+			ReadOnlyHint:    rt.Kind == tool.Read,
+			DestructiveHint: &destructive,
+			IdempotentHint:  rt.Kind != tool.Ephemeral,
+			OpenWorldHint:   &closed,
 		},
 	}
 }
@@ -166,10 +256,10 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Read your actor profile, course memberships, conversations, or active credentials.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "profile", RegistryName: "me.get"},
-			{Key: "memberships", RegistryName: "me.memberships"},
-			{Key: "conversations", RegistryName: "me.conversations"},
-			{Key: "credentials", RegistryName: "credential.list"},
+			{Key: "profile", RegistryName: "me.get", Summary: "read your actor profile"},
+			{Key: "memberships", RegistryName: "me.memberships", Summary: "read your course memberships"},
+			{Key: "conversations", RegistryName: "me.conversations", Summary: "read your conversations"},
+			{Key: "credentials", RegistryName: "credential.list", Summary: "list your active credentials"},
 		},
 	},
 	{
@@ -177,9 +267,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Issue an agent API token, change your password, or revoke a credential.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "issue_token", RegistryName: "credential.issue_token"},
-			{Key: "set_password", RegistryName: "credential.set_password"},
-			{Key: "revoke", RegistryName: "credential.revoke"},
+			{Key: "issue_token", RegistryName: "credential.issue_token", Summary: "issue an agent API token"},
+			{Key: "set_password", RegistryName: "credential.set_password", Summary: "change your password"},
+			{Key: "revoke", RegistryName: "credential.revoke", Summary: "revoke a credential"},
 		},
 	},
 	{
@@ -187,9 +277,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List your owned agents, inspect one agent, or list its credentials.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "agent.list"},
-			{Key: "get", RegistryName: "agent.get"},
-			{Key: "credentials", RegistryName: "agent.list_credentials"},
+			{Key: "list", RegistryName: "agent.list", Summary: "list your owned agents"},
+			{Key: "get", RegistryName: "agent.get", Summary: "inspect an owned agent"},
+			{Key: "credentials", RegistryName: "agent.list_credentials", Summary: "list an agent's credentials"},
 		},
 	},
 	{
@@ -197,13 +287,13 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, update, suspend, reactivate, withdraw, or manage tokens for your owned agents.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "agent.create"},
-			{Key: "update", RegistryName: "agent.update"},
-			{Key: "suspend", RegistryName: "agent.suspend"},
-			{Key: "reactivate", RegistryName: "agent.reactivate"},
-			{Key: "withdraw", RegistryName: "agent.withdraw"},
-			{Key: "issue_token", RegistryName: "agent.issue_token"},
-			{Key: "revoke_credential", RegistryName: "agent.revoke_credential"},
+			{Key: "create", RegistryName: "agent.create", Summary: "create an owned agent"},
+			{Key: "update", RegistryName: "agent.update", Summary: "update an owned agent"},
+			{Key: "suspend", RegistryName: "agent.suspend", Summary: "suspend an owned agent"},
+			{Key: "reactivate", RegistryName: "agent.reactivate", Summary: "reactivate an owned agent"},
+			{Key: "withdraw", RegistryName: "agent.withdraw", Summary: "withdraw an owned agent"},
+			{Key: "issue_token", RegistryName: "agent.issue_token", Summary: "issue an agent token"},
+			{Key: "revoke_credential", RegistryName: "agent.revoke_credential", Summary: "revoke an agent credential"},
 		},
 	},
 	{
@@ -216,9 +306,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, rotate secrets for, or revoke an OAuth client for an agent.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "oauth_client.create"},
-			{Key: "rotate", RegistryName: "oauth_client.rotate"},
-			{Key: "revoke", RegistryName: "oauth_client.revoke"},
+			{Key: "create", RegistryName: "oauth_client.create", Summary: "create an OAuth client for an agent"},
+			{Key: "rotate", RegistryName: "oauth_client.rotate", Summary: "rotate an OAuth client secret"},
+			{Key: "revoke", RegistryName: "oauth_client.revoke", Summary: "revoke an OAuth client or grant"},
 		},
 	},
 
@@ -228,10 +318,10 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Read, list, lookup, or inspect credentials of platform actors.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "get", RegistryName: "actor.get"},
-			{Key: "list", RegistryName: "actor.list"},
-			{Key: "credentials", RegistryName: "actor.list_credentials"},
-			{Key: "lookup", RegistryName: "actor.lookup_by_email"},
+			{Key: "get", RegistryName: "actor.get", Summary: "read a platform actor"},
+			{Key: "list", RegistryName: "actor.list", Summary: "list platform actors"},
+			{Key: "credentials", RegistryName: "actor.list_credentials", Summary: "inspect actor credentials"},
+			{Key: "lookup", RegistryName: "actor.lookup_by_email", Summary: "lookup an actor by email"},
 		},
 	},
 	{
@@ -239,10 +329,10 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Register, update, suspend, or reactivate a platform actor account.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "register", RegistryName: "actor.register"},
-			{Key: "update", RegistryName: "actor.update"},
-			{Key: "suspend", RegistryName: "actor.suspend"},
-			{Key: "reactivate", RegistryName: "actor.reactivate"},
+			{Key: "register", RegistryName: "actor.register", Summary: "register a platform actor"},
+			{Key: "update", RegistryName: "actor.update", Summary: "update a platform actor"},
+			{Key: "suspend", RegistryName: "actor.suspend", Summary: "suspend a platform actor"},
+			{Key: "reactivate", RegistryName: "actor.reactivate", Summary: "reactivate a platform actor"},
 		},
 	},
 	{
@@ -250,11 +340,11 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Issue tokens, revoke credentials, link SSO, or invite platform actors.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "issue_token", RegistryName: "actor.issue_token"},
-			{Key: "revoke", RegistryName: "actor.revoke_credential"},
-			{Key: "link_sso", RegistryName: "actor.link_sso"},
-			{Key: "invite", RegistryName: "actor.invite"},
-			{Key: "invite_new", RegistryName: "actor.invite_new"},
+			{Key: "issue_token", RegistryName: "actor.issue_token", Summary: "issue an actor token"},
+			{Key: "revoke", RegistryName: "actor.revoke_credential", Summary: "revoke an actor credential"},
+			{Key: "link_sso", RegistryName: "actor.link_sso", Summary: "link SSO to an actor"},
+			{Key: "invite", RegistryName: "actor.invite", Summary: "invite an existing actor"},
+			{Key: "invite_new", RegistryName: "actor.invite_new", Summary: "invite a new actor"},
 		},
 	},
 	{
@@ -277,8 +367,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create or update a custom course permission preset.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "preset.create"},
-			{Key: "update", RegistryName: "preset.update"},
+			{Key: "create", RegistryName: "preset.create", Summary: "create a permission preset"},
+			{Key: "update", RegistryName: "preset.update", Summary: "update a permission preset"},
 		},
 	},
 	{
@@ -291,8 +381,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Issue or revoke a credential for a site service.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "issue", RegistryName: "service.issue_credential"},
-			{Key: "revoke", RegistryName: "service.revoke_credential"},
+			{Key: "issue", RegistryName: "service.issue_credential", Summary: "issue a service credential"},
+			{Key: "revoke", RegistryName: "service.revoke_credential", Summary: "revoke a service credential"},
 		},
 	},
 	{
@@ -300,9 +390,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List, read, or test single sign-on identity providers.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "sso.list"},
-			{Key: "get", RegistryName: "sso.get"},
-			{Key: "test", RegistryName: "sso.test"},
+			{Key: "list", RegistryName: "sso.list", Summary: "list SSO identity providers"},
+			{Key: "get", RegistryName: "sso.get", Summary: "read an SSO provider"},
+			{Key: "test", RegistryName: "sso.test", Summary: "test an SSO provider"},
 		},
 	},
 	{
@@ -310,10 +400,10 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, update, enable, disable, or delete an SSO identity provider.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "sso.create"},
-			{Key: "update", RegistryName: "sso.update"},
-			{Key: "set_enabled", RegistryName: "sso.set_enabled"},
-			{Key: "delete", RegistryName: "sso.delete"},
+			{Key: "create", RegistryName: "sso.create", Summary: "create an SSO provider"},
+			{Key: "update", RegistryName: "sso.update", Summary: "update an SSO provider"},
+			{Key: "set_enabled", RegistryName: "sso.set_enabled", Summary: "enable or disable an SSO provider"},
+			{Key: "delete", RegistryName: "sso.delete", Summary: "delete an SSO provider"},
 		},
 	},
 	{
@@ -321,8 +411,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Read document transcription settings or list transcription jobs.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "settings", RegistryName: "document_text.admin_settings"},
-			{Key: "jobs", RegistryName: "document_text.admin_jobs"},
+			{Key: "settings", RegistryName: "document_text.admin_settings", Summary: "read document transcription settings"},
+			{Key: "jobs", RegistryName: "document_text.admin_jobs", Summary: "list document transcription jobs"},
 		},
 	},
 	{
@@ -340,9 +430,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List departments, read the department tree, or list department administrators.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "department.list"},
-			{Key: "tree", RegistryName: "department.list_tree"},
-			{Key: "admins", RegistryName: "department.list_admins"},
+			{Key: "list", RegistryName: "department.list", Summary: "list departments"},
+			{Key: "tree", RegistryName: "department.list_tree", Summary: "read the department tree"},
+			{Key: "admins", RegistryName: "department.list_admins", Summary: "list department administrators"},
 		},
 	},
 	{
@@ -350,11 +440,11 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, rename, move departments, or manage department administrators.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "department.create"},
-			{Key: "update", RegistryName: "department.update"},
-			{Key: "move", RegistryName: "department.move"},
-			{Key: "add_admin", RegistryName: "department.add_admin"},
-			{Key: "remove_admin", RegistryName: "department.remove_admin"},
+			{Key: "create", RegistryName: "department.create", Summary: "create a department"},
+			{Key: "update", RegistryName: "department.update", Summary: "rename a department"},
+			{Key: "move", RegistryName: "department.move", Summary: "move a department"},
+			{Key: "add_admin", RegistryName: "department.add_admin", Summary: "add a department administrator"},
+			{Key: "remove_admin", RegistryName: "department.remove_admin", Summary: "remove a department administrator"},
 		},
 	},
 
@@ -364,8 +454,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Read a course's details or list courses for administration.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "get", RegistryName: "course.get"},
-			{Key: "list", RegistryName: "course.list"},
+			{Key: "get", RegistryName: "course.get", Summary: "read a course's details"},
+			{Key: "list", RegistryName: "course.list", Summary: "list courses for administration"},
 		},
 	},
 	{
@@ -373,17 +463,17 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, update, activate, archive, move a course, or seat an instructor.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "course.create"},
-			{Key: "update", RegistryName: "course.update"},
-			{Key: "activate", RegistryName: "course.activate"},
-			{Key: "archive", RegistryName: "course.archive"},
-			{Key: "move", RegistryName: "course.move"},
-			{Key: "seat_instructor", RegistryName: "course.seat_instructor"},
+			{Key: "create", RegistryName: "course.create", Summary: "create a course"},
+			{Key: "update", RegistryName: "course.update", Summary: "update a course"},
+			{Key: "activate", RegistryName: "course.activate", Summary: "activate a course"},
+			{Key: "archive", RegistryName: "course.archive", Summary: "archive a course"},
+			{Key: "move", RegistryName: "course.move", Summary: "move a course"},
+			{Key: "seat_instructor", RegistryName: "course.seat_instructor", Summary: "seat a course instructor"},
 		},
 	},
 	{
 		Name:        "course_update_details",
-		Description: "Update a course's title, description, or time zone from your seat.",
+		Description: "Update a course's title or description from your seat.",
 		Ops:         []subOpSpec{{RegistryName: "course.update_details"}},
 	},
 	{
@@ -396,8 +486,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create a course invite link or revoke an existing one.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "course.join_link_create"},
-			{Key: "revoke", RegistryName: "course.join_link_revoke"},
+			{Key: "create", RegistryName: "course.join_link_create", Summary: "create a course invite link"},
+			{Key: "revoke", RegistryName: "course.join_link_revoke", Summary: "revoke a course invite link"},
 		},
 	},
 	{
@@ -405,10 +495,10 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List course members, read one seat, lookup an actor, or inspect delegate defaults.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "member.list"},
-			{Key: "get", RegistryName: "member.get"},
-			{Key: "lookup_actor", RegistryName: "member.lookup_actor"},
-			{Key: "delegate_defaults", RegistryName: "member.delegate_defaults"},
+			{Key: "list", RegistryName: "member.list", Summary: "list course members"},
+			{Key: "get", RegistryName: "member.get", Summary: "read one course seat"},
+			{Key: "lookup_actor", RegistryName: "member.lookup_actor", Summary: "lookup a course actor"},
+			{Key: "delegate_defaults", RegistryName: "member.delegate_defaults", Summary: "inspect delegate defaults"},
 		},
 	},
 	{
@@ -421,14 +511,14 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Add, pause, resume, remove, or update roles, permissions, and scopes of members.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "add", RegistryName: "member.add"},
-			{Key: "pause", RegistryName: "member.pause"},
-			{Key: "resume", RegistryName: "member.resume"},
-			{Key: "remove", RegistryName: "member.remove"},
-			{Key: "set_role", RegistryName: "member.set_role"},
-			{Key: "update_perms", RegistryName: "member.update_perms"},
-			{Key: "update_perms_bulk", RegistryName: "member.update_perms_bulk"},
-			{Key: "rescope", RegistryName: "member.rescope"},
+			{Key: "add", RegistryName: "member.add", Summary: "add a course member"},
+			{Key: "pause", RegistryName: "member.pause", Summary: "pause a member"},
+			{Key: "resume", RegistryName: "member.resume", Summary: "resume a member"},
+			{Key: "remove", RegistryName: "member.remove", Summary: "remove a member"},
+			{Key: "set_role", RegistryName: "member.set_role", Summary: "set a member's role"},
+			{Key: "update_perms", RegistryName: "member.update_perms", Summary: "update member permissions"},
+			{Key: "update_perms_bulk", RegistryName: "member.update_perms_bulk", Summary: "bulk update member permissions"},
+			{Key: "rescope", RegistryName: "member.rescope", Summary: "rescope a member"},
 		},
 	},
 	{
@@ -448,9 +538,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, update, or move a grading component in a course.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "component.create"},
-			{Key: "update", RegistryName: "component.update"},
-			{Key: "move", RegistryName: "component.move"},
+			{Key: "create", RegistryName: "component.create", Summary: "create a grading component"},
+			{Key: "update", RegistryName: "component.update", Summary: "update a grading component"},
+			{Key: "move", RegistryName: "component.move", Summary: "move a grading component"},
 		},
 	},
 	{
@@ -458,9 +548,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List assignments, read one assignment, or preview what deleting it removes.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "assignment.list"},
-			{Key: "get", RegistryName: "assignment.get"},
-			{Key: "delete_preview", RegistryName: "assignment.delete_preview"},
+			{Key: "list", RegistryName: "assignment.list", Summary: "list course assignments"},
+			{Key: "get", RegistryName: "assignment.get", Summary: "read one assignment"},
+			{Key: "delete_preview", RegistryName: "assignment.delete_preview", Summary: "preview assignment deletion"},
 		},
 	},
 	{
@@ -468,11 +558,11 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, update, publish, unpublish, or delete a course assignment.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "assignment.create"},
-			{Key: "update", RegistryName: "assignment.update"},
-			{Key: "publish", RegistryName: "assignment.publish"},
-			{Key: "unpublish", RegistryName: "assignment.unpublish"},
-			{Key: "delete", RegistryName: "assignment.delete"},
+			{Key: "create", RegistryName: "assignment.create", Summary: "create an assignment"},
+			{Key: "update", RegistryName: "assignment.update", Summary: "update an assignment"},
+			{Key: "publish", RegistryName: "assignment.publish", Summary: "publish an assignment"},
+			{Key: "unpublish", RegistryName: "assignment.unpublish", Summary: "unpublish an assignment"},
+			{Key: "delete", RegistryName: "assignment.delete", Summary: "delete an assignment"},
 		},
 	},
 	{
@@ -480,8 +570,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List course group sets or read one group set and its groups.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "group_set.list"},
-			{Key: "get", RegistryName: "group_set.get"},
+			{Key: "list", RegistryName: "group_set.list", Summary: "list course group sets"},
+			{Key: "get", RegistryName: "group_set.get", Summary: "read a group set and its groups"},
 		},
 	},
 	{
@@ -489,12 +579,12 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create or update group sets and groups, assign members, or split students.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create_set", RegistryName: "group_set.create"},
-			{Key: "update_set", RegistryName: "group_set.update"},
-			{Key: "create_group", RegistryName: "group.create"},
-			{Key: "update_group", RegistryName: "group.update"},
-			{Key: "set_members", RegistryName: "group.set_members"},
-			{Key: "split", RegistryName: "group.split"},
+			{Key: "create_set", RegistryName: "group_set.create", Summary: "create a group set"},
+			{Key: "update_set", RegistryName: "group_set.update", Summary: "update a group set"},
+			{Key: "create_group", RegistryName: "group.create", Summary: "create groups"},
+			{Key: "update_group", RegistryName: "group.update", Summary: "update a group"},
+			{Key: "set_members", RegistryName: "group.set_members", Summary: "assign group members"},
+			{Key: "split", RegistryName: "group.split", Summary: "split students into groups"},
 		},
 	},
 	{
@@ -507,9 +597,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List submissions, read one submission, or check assignment submission roster status.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "submission.list"},
-			{Key: "get", RegistryName: "submission.get"},
-			{Key: "roster", RegistryName: "submission.roster"},
+			{Key: "list", RegistryName: "submission.list", Summary: "list submissions"},
+			{Key: "get", RegistryName: "submission.get", Summary: "read one submission"},
+			{Key: "roster", RegistryName: "submission.roster", Summary: "check submission roster status"},
 		},
 	},
 	{
@@ -517,9 +607,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Start a submission, update its draft text, or hand it in.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "submission.create"},
-			{Key: "update_draft", RegistryName: "submission.update_draft"},
-			{Key: "submit", RegistryName: "submission.submit"},
+			{Key: "create", RegistryName: "submission.create", Summary: "start a submission"},
+			{Key: "update_draft", RegistryName: "submission.update_draft", Summary: "update submission draft text"},
+			{Key: "submit", RegistryName: "submission.submit", Summary: "hand in a submission"},
 		},
 	},
 	{
@@ -527,9 +617,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Update submission lateness, record missing work, or adjust group members.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "set_lateness", RegistryName: "submission.set_lateness"},
-			{Key: "record_missing", RegistryName: "submission.record_missing"},
-			{Key: "set_members", RegistryName: "submission.set_members"},
+			{Key: "set_lateness", RegistryName: "submission.set_lateness", Summary: "update submission lateness"},
+			{Key: "record_missing", RegistryName: "submission.record_missing", Summary: "record missing work"},
+			{Key: "set_members", RegistryName: "submission.set_members", Summary: "adjust submission group members"},
 		},
 	},
 	{
@@ -537,11 +627,11 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List documents or read a document, its versions, file URL, or text.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "document.list"},
-			{Key: "get", RegistryName: "document.get"},
-			{Key: "versions", RegistryName: "document.versions"},
-			{Key: "file", RegistryName: "document.file"},
-			{Key: "text", RegistryName: "document.text"},
+			{Key: "list", RegistryName: "document.list", Summary: "list documents"},
+			{Key: "get", RegistryName: "document.get", Summary: "read a document"},
+			{Key: "versions", RegistryName: "document.versions", Summary: "list document versions"},
+			{Key: "file", RegistryName: "document.file", Summary: "get a file download URL"},
+			{Key: "text", RegistryName: "document.text", Summary: "read file text"},
 		},
 	},
 	{
@@ -559,15 +649,15 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, version, publish, update, archive documents, or manage transcriptions and renditions.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "create", RegistryName: "document.create"},
-			{Key: "add_version", RegistryName: "document.add_version"},
-			{Key: "publish", RegistryName: "document.publish"},
-			{Key: "update", RegistryName: "document.update"},
-			{Key: "archive", RegistryName: "document.archive"},
-			{Key: "unarchive", RegistryName: "document.unarchive"},
-			{Key: "text_update", RegistryName: "document.text_update"},
-			{Key: "text_retranscribe", RegistryName: "document.text_retranscribe"},
-			{Key: "rendition_retry", RegistryName: "document.rendition_retry"},
+			{Key: "create", RegistryName: "document.create", Summary: "create a document"},
+			{Key: "add_version", RegistryName: "document.add_version", Summary: "add a document version"},
+			{Key: "publish", RegistryName: "document.publish", Summary: "publish a document version"},
+			{Key: "update", RegistryName: "document.update", Summary: "update document metadata"},
+			{Key: "archive", RegistryName: "document.archive", Summary: "archive a document"},
+			{Key: "unarchive", RegistryName: "document.unarchive", Summary: "unarchive a document"},
+			{Key: "text_update", RegistryName: "document.text_update", Summary: "update file text"},
+			{Key: "text_retranscribe", RegistryName: "document.text_retranscribe", Summary: "retranscribe a file"},
+			{Key: "rendition_retry", RegistryName: "document.rendition_retry", Summary: "retry file rendition"},
 		},
 	},
 	{
@@ -582,9 +672,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List grades, read one grade, or read the course gradebook.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "grade.list"},
-			{Key: "get", RegistryName: "grade.get"},
-			{Key: "gradebook", RegistryName: "gradebook.get"},
+			{Key: "list", RegistryName: "grade.list", Summary: "list grades"},
+			{Key: "get", RegistryName: "grade.get", Summary: "read one grade"},
+			{Key: "gradebook", RegistryName: "gradebook.get", Summary: "read a student's gradebook"},
 		},
 	},
 	{
@@ -592,9 +682,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Enter a draft grade, regrade a posted grade, or adjust a member score.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "submit", RegistryName: "grade.submit"},
-			{Key: "regrade", RegistryName: "grade.regrade"},
-			{Key: "adjust", RegistryName: "grade.adjust"},
+			{Key: "submit", RegistryName: "grade.submit", Summary: "enter a draft grade"},
+			{Key: "regrade", RegistryName: "grade.regrade", Summary: "regrade a posted grade"},
+			{Key: "adjust", RegistryName: "grade.adjust", Summary: "adjust a member score"},
 		},
 	},
 	{
@@ -602,9 +692,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Post draft grades, undo ungraded-as-zero marks, or apply peer evaluation results.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "post", RegistryName: "grade.post"},
-			{Key: "undo_ungraded_as_zero", RegistryName: "grade.undo_ungraded_as_zero"},
-			{Key: "apply_peer", RegistryName: "grade.apply_peer"},
+			{Key: "post", RegistryName: "grade.post", Summary: "post draft grades"},
+			{Key: "undo_ungraded_as_zero", RegistryName: "grade.undo_ungraded_as_zero", Summary: "undo ungraded-as-zero marks"},
+			{Key: "apply_peer", RegistryName: "grade.apply_peer", Summary: "apply peer evaluation results"},
 		},
 	},
 	{
@@ -612,9 +702,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Override a student component total, clear an override, or comment on totals.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "override", RegistryName: "grade.override_total"},
-			{Key: "clear_override", RegistryName: "grade.clear_override"},
-			{Key: "comment", RegistryName: "grade.comment_total"},
+			{Key: "override", RegistryName: "grade.override_total", Summary: "override a component total"},
+			{Key: "clear_override", RegistryName: "grade.clear_override", Summary: "clear a total override"},
+			{Key: "comment", RegistryName: "grade.comment_total", Summary: "comment on a component total"},
 		},
 	},
 	{
@@ -622,8 +712,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Read a group assignment peer evaluation form or aggregated peer results.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "form", RegistryName: "peer_form.get"},
-			{Key: "results", RegistryName: "peer_review.results"},
+			{Key: "form", RegistryName: "peer_form.get", Summary: "read a peer evaluation form"},
+			{Key: "results", RegistryName: "peer_review.results", Summary: "read aggregated peer results"},
 		},
 	},
 	{
@@ -641,9 +731,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "List your own actions, pending proposals to decide, or actions awaiting review.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "mine", RegistryName: "action.list_mine"},
-			{Key: "proposed", RegistryName: "action.list_proposed"},
-			{Key: "pending_review", RegistryName: "action.list_pending_review"},
+			{Key: "mine", RegistryName: "action.list_mine", Summary: "list your own actions"},
+			{Key: "proposed", RegistryName: "action.list_proposed", Summary: "list pending proposals to decide"},
+			{Key: "pending_review", RegistryName: "action.list_pending_review", Summary: "list actions awaiting review"},
 		},
 	},
 	{
@@ -656,8 +746,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Approve, reject, or request changes on a proposal, or review an action.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "decide", RegistryName: "action.decide"},
-			{Key: "review", RegistryName: "action.review"},
+			{Key: "decide", RegistryName: "action.decide", Summary: "decide a proposal"},
+			{Key: "review", RegistryName: "action.review", Summary: "review an action"},
 		},
 	},
 	{
@@ -670,12 +760,12 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Read conversations, messages, attachments, respondents, or get an attachment upload URL.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "list", RegistryName: "conversation.list"},
-			{Key: "get", RegistryName: "conversation.get"},
-			{Key: "messages", RegistryName: "conversation.messages"},
-			{Key: "attachment", RegistryName: "conversation.attachment"},
-			{Key: "respondents", RegistryName: "conversation.respondents"},
-			{Key: "upload_url", RegistryName: "conversation.upload_url"},
+			{Key: "list", RegistryName: "conversation.list", Summary: "list conversations"},
+			{Key: "get", RegistryName: "conversation.get", Summary: "read a conversation"},
+			{Key: "messages", RegistryName: "conversation.messages", Summary: "read conversation messages"},
+			{Key: "attachment", RegistryName: "conversation.attachment", Summary: "get an attachment download URL"},
+			{Key: "respondents", RegistryName: "conversation.respondents", Summary: "list conversation respondents"},
+			{Key: "upload_url", RegistryName: "conversation.upload_url", Summary: "get an attachment upload URL"},
 		},
 	},
 	{
@@ -688,8 +778,8 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Open a new conversation with an agent or send a follow-up question.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "open", RegistryName: "conversation.open"},
-			{Key: "ask", RegistryName: "conversation.ask"},
+			{Key: "open", RegistryName: "conversation.open", Summary: "open a new conversation with an agent"},
+			{Key: "ask", RegistryName: "conversation.ask", Summary: "send a follow-up question"},
 		},
 	},
 	{
@@ -707,10 +797,10 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Close a conversation, retract a message, mark read, or retry attachment rendition.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "close", RegistryName: "conversation.close"},
-			{Key: "retract", RegistryName: "conversation.retract"},
-			{Key: "mark_read", RegistryName: "conversation.mark_read"},
-			{Key: "rendition_retry", RegistryName: "conversation.rendition_retry"},
+			{Key: "close", RegistryName: "conversation.close", Summary: "close a conversation"},
+			{Key: "retract", RegistryName: "conversation.retract", Summary: "retract a message"},
+			{Key: "mark_read", RegistryName: "conversation.mark_read", Summary: "mark a conversation read"},
+			{Key: "rendition_retry", RegistryName: "conversation.rendition_retry", Summary: "retry attachment rendition"},
 		},
 	},
 	{
@@ -728,9 +818,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Search, list, or read persistent agent memory entries.",
 		DispatchField: "view",
 		Ops: []subOpSpec{
-			{Key: "search", RegistryName: "memory.search"},
-			{Key: "list", RegistryName: "memory.list"},
-			{Key: "get", RegistryName: "memory.get"},
+			{Key: "search", RegistryName: "memory.search", Summary: "search agent memory"},
+			{Key: "list", RegistryName: "memory.list", Summary: "list agent memory entries"},
+			{Key: "get", RegistryName: "memory.get", Summary: "read an agent memory entry"},
 		},
 	},
 	{
@@ -738,9 +828,9 @@ var mcpSpecs = []mcpToolSpec{
 		Description:   "Create, update, or delete an agent memory entry.",
 		DispatchField: "action",
 		Ops: []subOpSpec{
-			{Key: "write", RegistryName: "memory.write"},
-			{Key: "update", RegistryName: "memory.update"},
-			{Key: "forget", RegistryName: "memory.forget"},
+			{Key: "write", RegistryName: "memory.write", Summary: "create an agent memory entry"},
+			{Key: "update", RegistryName: "memory.update", Summary: "update an agent memory entry"},
+			{Key: "forget", RegistryName: "memory.forget", Summary: "delete an agent memory entry"},
 		},
 	},
 	{

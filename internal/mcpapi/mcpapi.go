@@ -692,6 +692,7 @@ func unpackArgs(raw json.RawMessage, rt *resolvedTool) ([]byte, tool.Tool, strin
 		return nil, tool.Tool{}, "", nil, fmt.Errorf("arguments must be a JSON object")
 	}
 	target := rt.Ops[0].Tool
+	var targetProps map[string]bool
 	if rt.DispatchField != "" {
 		rawKey, ok := args[rt.DispatchField]
 		if !ok {
@@ -706,6 +707,7 @@ func unpackArgs(raw json.RawMessage, rt *resolvedTool) ([]byte, tool.Tool, strin
 			return nil, tool.Tool{}, "", nil, fmt.Errorf("%s must be one of %s", rt.DispatchField, opKeys(rt.Ops))
 		}
 		target = subOp.Tool
+		targetProps = subOp.Props
 		delete(args, rt.DispatchField)
 	}
 	var key string
@@ -730,6 +732,16 @@ func unpackArgs(raw json.RawMessage, rt *resolvedTool) ([]byte, tool.Tool, strin
 				revises = &id
 			}
 			delete(args, Revises)
+		}
+	}
+	if rt.DispatchField != "" && targetProps != nil {
+		for k := range args {
+			if targetProps[k] || !rt.AllProps[k] {
+				continue
+			}
+			if rt.DispatchField == "view" || strings.HasSuffix(k, "_id") || k == "id" {
+				delete(args, k)
+			}
 		}
 	}
 	rest, err := json.Marshal(args)

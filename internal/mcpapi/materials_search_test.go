@@ -1,6 +1,7 @@
 package mcpapi_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AIShie-Education/AIShie-Core/internal/blob"
 	"github.com/AIShie-Education/AIShie-Core/internal/testkit"
 	"github.com/AIShie-Education/AIShie-Core/internal/tools"
 )
@@ -58,6 +60,36 @@ func TestCourseMaterialsSearchOverMCPAndREST(t *testing.T) {
 	readEnv, _ := call(t, s, out.Hits[0].Read.Tool, out.Hits[0].Read.Arguments)
 	if readEnv.Status != "executed" {
 		t.Fatalf("MCP follow-up document_read: %+v", readEnv)
+	}
+
+	// Switching view from text/get to file with version_id and part preserved must also succeed.
+	upOut := testkit.Result[tools.UploadURLOut](t, f.c.MustCall(f.c.Sato, "document.upload_url", m{
+		"course_id": f.c.Course, "kind": "material", "content_type": "text/plain",
+	}, "search-upload"))
+	key, ct, err := f.c.Blob.Redeem(strings.TrimPrefix(upOut.UploadURL, "http://lms.test"+blob.BlobPath), "PUT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.Blob.Put(context.Background(), key, ct, bytes.NewReader([]byte("hello world\n")), 12); err != nil {
+		t.Fatal(err)
+	}
+	withFile := testkit.Result[tools.DocumentCreateOut](t, f.c.MustCall(f.c.Sato, "document.create", m{
+		"course_id": f.c.Course, "kind": "material", "title": "File Search",
+		"files": []m{{"upload_token": upOut.UploadToken, "filename": "notes.txt"}},
+	}, "search-file-doc"))
+	f.c.MustCall(f.c.Sato, "document.publish", m{
+		"course_id": f.c.Course, "document_id": withFile.DocumentID, "version_id": *withFile.VersionID,
+	}, "search-file-pub")
+	fileReadEnv, _ := call(t, s, "document_read", m{
+		"view":        "file",
+		"course_id":   f.c.Course,
+		"document_id": withFile.DocumentID,
+		"version_id":  *withFile.VersionID,
+		"file_id":     withFile.FileIDs[0],
+		"part":        1,
+	})
+	if fileReadEnv.Status != "executed" {
+		t.Fatalf("document_read(view=file) with version_id and part: %+v", fileReadEnv)
 	}
 
 	// The same token and registry declaration serve the REST route unchanged.

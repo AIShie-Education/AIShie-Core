@@ -129,7 +129,7 @@ func oauthClientCreate() tool.Tool {
 		Description: "Create an OAuth client for one of your Agent actors, or any agent as a platform administrator. " +
 			"With redirect_uris, the client uses OAuth 2.1 authorization_code (PKCE S256) and rotating refresh_token; " +
 			"without redirect_uris, it uses client_credentials. Confidential clients show the generated secret once and keep only its SHA-256 hash.",
-		Kind: tool.Write, Gate: self, SecretOut: []string{"client_secret"},
+		Kind: tool.Write, Gate: humanOnly(self), SecretOut: []string{"client_secret"},
 		HTTP: tool.Route{Method: "POST", Pattern: "/v1/agents/{agent_id}/oauth-clients"},
 		Resolve: func(_ context.Context, _ dbq.Querier, in OAuthClientCreateIn) (tool.Target, error) {
 			return oauthClientTarget(in.AgentID), nil
@@ -193,7 +193,7 @@ func oauthClientList() tool.Tool {
 		Name: "oauth_client.list",
 		Description: "An Agent actor's OAuth clients and authorized OAuth 2.1 grants, newest first, with their labels, " +
 			"scopes, redirect URIs and rotation/revocation timestamps. For its owner or a platform administrator.",
-		Kind: tool.Read, Gate: self,
+		Kind: tool.Read, Gate: humanOnly(self),
 		HTTP: tool.Route{Method: "GET", Pattern: "/v1/agents/{agent_id}/oauth-clients"},
 		Resolve: func(_ context.Context, _ dbq.Querier, in OAuthClientAgentIn) (tool.Target, error) {
 			return oauthClientTarget(in.AgentID), nil
@@ -245,7 +245,7 @@ func oauthClientRotate() tool.Tool {
 		Name: "oauth_client.rotate",
 		Description: "Rotate a confidential OAuth client's secret: the old secret and every outstanding code, refresh " +
 			"token and access token of that client stop working in the same transaction. The new secret is returned once.",
-		Kind: tool.Write, Gate: self, SecretOut: []string{"client_secret"},
+		Kind: tool.Write, Gate: humanOnly(self), SecretOut: []string{"client_secret"},
 		HTTP: tool.Route{Method: "POST", Pattern: "/v1/agents/{agent_id}/oauth-clients/{client_id}/rotate"},
 		Resolve: func(_ context.Context, _ dbq.Querier, in OAuthClientIDIn) (tool.Target, error) {
 			return oauthClientTarget(in.AgentID), nil
@@ -309,7 +309,7 @@ func oauthClientRevoke() tool.Tool {
 		Name: "oauth_client.revoke",
 		Description: "Revoke an OAuth client or an authorized OAuth 2.1 grant (by client_id or grant_id): every " +
 			"secret, authorization code, refresh token and access token stops working in the same transaction.",
-		Kind: tool.Write, Gate: self,
+		Kind: tool.Write, Gate: humanOnly(self),
 		HTTP: tool.Route{Method: "POST", Pattern: "/v1/agents/{agent_id}/oauth-clients/{client_id}/revoke"},
 		Resolve: func(_ context.Context, _ dbq.Querier, in OAuthClientIDIn) (tool.Target, error) {
 			return oauthClientTarget(in.AgentID), nil

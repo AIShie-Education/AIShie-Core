@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/AIShie-Education/AIShie-Core/internal/tool"
 )
@@ -12,15 +13,17 @@ import (
 // nonObviousDescriptions supplies concise hints only where a parameter name
 // alone is ambiguous; self-explanatory parameters omit descriptions.
 var nonObviousDescriptions = map[string]string{
-	"wait_s": "Long-poll seconds",
-	"part":   "1-based chunk",
-	"by":     "size or count",
-	"n":      "Group size or count",
+	"wait_s":    "Long-poll seconds",
+	"part":      "1-based chunk",
+	"by":        "size or count",
+	"n":         "Group size or count",
+	"since_seq": "after sequence number",
 }
 
 func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp) json.RawMessage {
 	mergedProps := map[string]any{}
 	var reqIntersection []string
+	condReq := map[string][]string{}
 
 	for i, op := range ops {
 		raw, err := json.Marshal(op.Tool.InputSchema)
@@ -52,6 +55,9 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 				continue
 			}
 			opReq = append(opReq, r)
+			if dispatchField != "" && op.Key != "" {
+				condReq[r] = append(condReq[r], op.Key)
+			}
 		}
 		if i == 0 {
 			reqIntersection = opReq
@@ -91,6 +97,27 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 	for _, r := range reqIntersection {
 		if !slices.Contains(required, r) {
 			required = append(required, r)
+		}
+	}
+	if dispatchField != "" && len(ops) > 1 {
+		for name, rawProp := range mergedProps {
+			if slices.Contains(required, name) {
+				continue
+			}
+			forOps := condReq[name]
+			if len(forOps) == 0 {
+				continue
+			}
+			propMap, ok := rawProp.(map[string]any)
+			if !ok {
+				continue
+			}
+			reqHint := "Required for " + dispatchField + "=" + strings.Join(forOps, ", ")
+			if existing, _ := propMap["description"].(string); existing != "" {
+				propMap["description"] = existing + "; " + reqHint
+			} else {
+				propMap["description"] = reqHint
+			}
 		}
 	}
 	if kind == tool.Write {
