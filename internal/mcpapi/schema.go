@@ -24,6 +24,7 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 	mergedProps := map[string]any{}
 	var reqIntersection []string
 	condReq := map[string][]string{}
+	optInOp := map[string]bool{}
 
 	for i, op := range ops {
 		raw, err := json.Marshal(op.Tool.InputSchema)
@@ -67,6 +68,9 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 
 		props, _ := s["properties"].(map[string]any)
 		for name, rawProp := range props {
+			if !slices.Contains(opReq, name) {
+				optInOp[name] = true
+			}
 			propMap, ok := rawProp.(map[string]any)
 			if !ok {
 				continue
@@ -101,7 +105,7 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 	}
 	if dispatchField != "" && len(ops) > 1 {
 		for name, rawProp := range mergedProps {
-			if slices.Contains(required, name) {
+			if slices.Contains(required, name) || !optInOp[name] {
 				continue
 			}
 			forOps := condReq[name]

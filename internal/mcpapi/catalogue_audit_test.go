@@ -68,6 +68,12 @@ func schemaPropsAndEnum(t *testing.T, tl *mcp.Tool, dispatchField string) (map[s
 func TestCatalogueAnnotationsAndSchemas(t *testing.T) {
 	cat := testCatalogue(t)
 	totalBytes := 0
+	llmBytes := 0
+	type llmTool struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		InputSchema any    `json:"inputSchema"`
+	}
 	for _, rt := range cat.ordered {
 		tl := rt.Full
 		b, err := json.Marshal(tl)
@@ -75,6 +81,8 @@ func TestCatalogueAnnotationsAndSchemas(t *testing.T) {
 			t.Fatalf("%s: marshal: %v", tl.Name, err)
 		}
 		totalBytes += len(b)
+		lb, _ := json.Marshal(llmTool{Name: tl.Name, Description: tl.Description, InputSchema: tl.InputSchema})
+		llmBytes += len(lb)
 
 		if tl.Annotations == nil {
 			t.Fatalf("%s: missing Annotations", tl.Name)
@@ -114,7 +122,11 @@ func TestCatalogueAnnotationsAndSchemas(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("full catalogue serialized bytes: %d (~%d tokens)", totalBytes, totalBytes/4)
+	avgLLM := float64((llmBytes+3)/4) / float64(len(cat.ordered))
+	t.Logf("full catalogue serialized bytes: %d (~%d tokens), llm bytes: %d (avg %.1f tokens/tool)", totalBytes, totalBytes/4, llmBytes, avgLLM)
+	if avgLLM > 135.0 {
+		t.Errorf("average LLM tokens/tool %.1f exceeds 135.0 budget", avgLLM)
+	}
 
 	if strings.Contains(cat.byName["course_update_details"].Full.Description, "time zone") {
 		t.Errorf("course_update_details description still mentions time zone: %q", cat.byName["course_update_details"].Full.Description)
