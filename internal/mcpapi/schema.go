@@ -112,7 +112,7 @@ func buildInputSchema(kind tool.Kind, dispatchField string, ops []resolvedSubOp)
 			if !ok {
 				continue
 			}
-			reqHint := "Required for " + dispatchField + "=" + strings.Join(forOps, ", ")
+			reqHint := "req: " + strings.Join(forOps, ",")
 			if existing, _ := propMap["description"].(string); existing != "" {
 				propMap["description"] = existing + "; " + reqHint
 			} else {

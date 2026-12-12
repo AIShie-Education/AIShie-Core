@@ -120,8 +120,8 @@ func TestCatalogueAnnotationsAndSchemas(t *testing.T) {
 		t.Errorf("course_update_details description still mentions time zone: %q", cat.byName["course_update_details"].Full.Description)
 	}
 	gradeProps, _ := schemaPropsAndEnum(t, cat.byName["grade_read"].Full, "view")
-	if sm, _ := gradeProps["student_member_id"].(map[string]any); !strings.Contains(sm["description"].(string), "view=gradebook") {
-		t.Errorf("grade_read.student_member_id description = %v, want view=gradebook hint", sm["description"])
+	if sm, _ := gradeProps["student_member_id"].(map[string]any); !strings.Contains(sm["description"].(string), "req: gradebook") {
+		t.Errorf("grade_read.student_member_id description = %v, want 'req: gradebook' hint", sm["description"])
 	}
 	eventProps, _ := schemaPropsAndEnum(t, cat.byName["event_list"].Full, "")
 	if ss, _ := eventProps["since_seq"].(map[string]any); ss["description"] != "after sequence number" {

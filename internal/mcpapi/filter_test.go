@@ -187,9 +187,14 @@ func TestFilterOAuthScopeAndUnseatedActor(t *testing.T) {
 	// Unseated agent gets only CallerKind-compatible Self tools, no course/admin/platform tools.
 	unseated := c.Actor("agent", "unseated")
 	_, unseatedMap := listMCPTools(t, srv, tokenForActor(t, c, unseated))
-	for _, want := range []string{"me_read", "credential_manage", "memory_read", "memory_write", "term_list", "preset_list"} {
+	for _, want := range []string{"me_read", "credential_manage", "term_list", "preset_list"} {
 		if unseatedMap[want] == nil {
 			t.Errorf("unseated agent missing self tool %q", want)
+		}
+	}
+	for _, hidden := range []string{"memory_read", "memory_write", "oauth_client_list", "oauth_client_manage"} {
+		if unseatedMap[hidden] != nil {
+			t.Errorf("unseated agent with memory disabled unexpectedly offered %q", hidden)
 		}
 	}
 	if got := schemaPropEnum(t, unseatedMap["credential_manage"], "action"); !slices.Equal(got, []string{"issue_token", "revoke"}) {
